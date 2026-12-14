@@ -1,0 +1,33 @@
+{
+  "grpc_listen_addr": "0.0.0.0:9443",
+  "http_listen_addr": "0.0.0.0:8080",
+  "heartbeat_interval_sec": 15,
+  "deployment_timeout_sec": 90,
+  "circuit_breaker_sec": 60,
+  "edge_overflow_enabled": true,
+  "edge_overflow_util_percent": 80,
+  "log_file": "logs/hub.log",
+  "state_file": "data/hub_state.json",
+  "tls": {
+    "mode": "tls",
+    "ca_cert_file": "certs/ca.crt",
+    "cert_file": "certs/hub.crt",
+    "key_file": "certs/hub.key",
+    "require_client_cert": true
+  },
+  "auth": {
+    "admin_username": "admin",
+    "admin_password": "change-me-strong-password",
+    "api_keys": [
+      "sk-ailoom-change-me-secret"
+    ]
+  },
+  "upstreams": [
+    {
+      "name": "deepseek-cloud",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "",
+      "models": ["deepseek-chat", "deepseek-reasoner"]
+    }
+  ]
+}

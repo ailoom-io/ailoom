@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AILoom Hub — Edge AI Control Plane</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo-dot"></div>
+        <div>
+          <h1>AILoom Hub</h1>
+          <p class="subtitle">Edge AI Control Plane</p>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="overview">Overview</button>
+        <button class="nav-item" data-view="nodes">Edge Nodes</button>
+        <button class="nav-item" data-view="models">Models &amp; Deploy</button>
+        <button class="nav-item" data-view="serving">Serving &amp; Auth</button>
+        <button class="nav-item" data-view="playground">Playground</button>
+        <button class="nav-item" data-view="logs">System Logs</button>
+      </nav>
+
+      <div id="ext-nav-group" class="ext-nav-group hidden">
+        <div class="nav-section-title">Extensions</div>
+        <div id="ext-nav" class="nav-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <span id="security-badge" class="badge badge-neutral">Security: --</span>
+        <span id="version-badge" class="badge badge-neutral">v--</span>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <h2 id="view-title">Overview</h2>
+        <div class="topbar-right">
+          <span id="auth-badge" class="badge badge-neutral">Auth: --</span>
+          <button id="login-open-btn" class="btn btn-secondary">Sign In</button>
+          <button id="logout-btn" class="btn btn-ghost hidden">Sign Out</button>
+          <button id="refresh-btn" class="btn btn-secondary">Refresh</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. Overview -->
+        <section id="view-overview" class="view-pane">
+          <div class="stats-grid">
+            <div class="stat-card"><div class="stat-label">Online Edge Nodes</div><div id="stat-nodes" class="stat-value">0</div></div>
+            <div class="stat-card"><div class="stat-label">Available Models</div><div id="stat-models" class="stat-value">0</div></div>
+            <div class="stat-card"><div class="stat-label">Active Deployments</div><div id="stat-deployments" class="stat-value">0</div></div>
+            <div class="stat-card"><div class="stat-label">Accelerators (GPU/NPU)</div><div id="stat-gpus" class="stat-value">0</div></div>
+            <div class="stat-card"><div class="stat-label">Avg GPU Utilization</div><div id="stat-gpu-util" class="stat-value">--</div></div>
+            <div class="stat-card"><div class="stat-label">Inference P95 Latency</div><div id="stat-p95" class="stat-value">--</div></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h3>Unified Gateway Endpoints</h3></div>
+            <div class="kv-grid">
+              <div><span class="kv-label">OpenAI Unified Endpoint</span><code id="unified-endpoint">--</code></div>
+              <div><span class="kv-label">gRPC Reverse Tunnel</span><code id="stat-grpc">--</code></div>
+              <div><span class="kv-label">3rd-Party Upstreams</span><span id="stat-upstreams">0</span></div>
+              <div><span class="kv-label">Registered Models</span><span id="stat-reg-models">0</span></div>
+              <div><span class="kv-label">External Endpoints (online/total)</span><span id="stat-endpoints">0 / 0</span></div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h3>GPU Utilization Trend</h3>
+              <span id="gpu-chart-hint" class="hint">15s samples · last 30 min</span>
+            </div>
+            <svg id="gpu-chart" class="sparkline" viewBox="0 0 640 160" preserveAspectRatio="none"></svg>
+            <div id="gpu-legend" class="chart-legend"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Alerts</h3>
+              <span id="alert-counts" class="hint">--</span>
+            </div>
+            <div id="alerts-list" class="item-list"></div>
+          </div>
+        </section>
+
+        <!-- 2. Edge Nodes -->
+        <section id="view-nodes" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Connected Edge Nodes</h3>
+              <span class="hint">Outbound mTLS gRPC · Local action whitelists are read-only</span>
+            </div>
+            <div id="nodes-container" class="nodes-list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Whitelisted Action Output</h3>
+              <button id="clear-action-btn" class="btn btn-ghost">Clear</button>
+            </div>
+            <pre id="action-output" class="terminal terminal-sm">Trigger any whitelisted action on a node to inspect output.</pre>
+          </div>
+        </section>
+
+        <!-- 3. Models & Deployments -->
+        <section id="view-models" class="view-pane hidden">
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header"><h3>Model Registry</h3></div>
+              <div class="inline-form">
+                <input id="mdl-name" placeholder="Model name (e.g. qwen2.5:14b)" />
+                <input id="mdl-version" placeholder="Version (v1.0.0)" value="v1.0.0" />
+                <select id="mdl-framework">
+                  <option value="ollama">Ollama</option>
+                  <option value="vllm">vLLM</option>
+                  <option value="pytorch">PyTorch</option>
+                  <option value="onnx">ONNX Runtime</option>
+                  <option value="custom">Custom Worker</option>
+                </select>
+                <input id="mdl-url" placeholder="Source URL (optional)" />
+                <button id="add-model-btn" class="btn btn-primary">Register Model</button>
+              </div>
+              <div id="models-list" class="item-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header"><h3>Service Deployments</h3></div>
+              <div class="inline-form">
+                <input id="dep-name" placeholder="Service name (e.g. prod-qwen)" />
+                <input id="dep-model" placeholder="Model ID (e.g. qwen2.5:14b)" />
+                <input id="dep-engine" placeholder="Engine (vllm/ollama/triton)" value="vllm" />
+                <input id="dep-target" placeholder="Target node (or auto)" value="auto" />
+                <input id="dep-replicas" type="number" min="1" max="32" value="1" title="副本数：auto 时按 strategy 打散到不同节点" />
+                <select id="dep-strategy" title="放置策略">
+                  <option value="spread">spread（跨节点打散）</option>
+                </select>
+                <input id="dep-weight" type="number" min="1" max="100" value="100" title="灰度权重 1-100" />
+                <input id="dep-sha" placeholder="SHA256 (optional)" />
+                <button id="add-dep-btn" class="btn btn-primary">Deploy Service</button>
+              </div>
+              <div id="deployments-list" class="item-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. Serving, API Keys & 3rd-Party Upstreams -->
+        <section id="view-serving" class="view-pane hidden">
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-header"><h3>API Keys (Authentication)</h3></div>
+              <div class="inline-form">
+                <input id="key-name" placeholder="Application name (e.g. web-portal)" />
+                <input id="key-qps" type="number" value="60" placeholder="QPS Limit" />
+                <button id="create-key-btn" class="btn btn-primary">Issue API Key</button>
+              </div>
+              <div id="new-key-box" class="new-key-box hidden">
+                <div class="hint">Copy this key now — it is shown only once and stored as a hash.</div>
+                <div class="action-row">
+                  <code id="new-key-value"></code>
+                  <button id="copy-new-key" class="btn btn-secondary">Copy</button>
+                </div>
+              </div>
+              <div id="keys-list" class="item-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header"><h3>3rd-Party OpenAI Upstreams</h3></div>
+              <div class="inline-form">
+                <input id="up-name" placeholder="Provider name (e.g. deepseek)" />
+                <input id="up-url" placeholder="Base URL (https://api.deepseek.com)" />
+                <input id="up-key" type="password" placeholder="Upstream API Key" />
+                <input id="up-models" placeholder="Models (comma-separated)" />
+                <div class="action-row">
+                  <button id="test-up-btn" class="btn btn-secondary">Test Connectivity</button>
+                  <button id="add-up-btn" class="btn btn-primary">Save Upstream</button>
+                </div>
+                <div id="up-probe-msg" class="hint"></div>
+              </div>
+              <div id="upstreams-list" class="item-list"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3>No-Agent External Endpoints</h3>
+              <span class="hint">Register already-running vLLM / OpenAI-compatible services directly — no agent install</span>
+            </div>
+            <div class="inline-form">
+              <input id="ep-name" placeholder="Endpoint name (e.g. lab-vllm-a)" />
+              <input id="ep-url" placeholder="Base URL (http://10.0.0.5:8000)" />
+              <input id="ep-key" type="password" placeholder="API Key (optional)" />
+              <input id="ep-models" placeholder="Models (comma-separated, empty = accept any)" />
+              <div class="action-row">
+                <button id="test-ep-btn" class="btn btn-secondary">Test Connectivity</button>
+                <button id="add-ep-btn" class="btn btn-primary">Register Endpoint</button>
+              </div>
+              <div id="ep-probe-msg" class="hint"></div>
+            </div>
+            <div id="endpoints-list" class="item-list"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header"><h3>Unified Service Usage Example</h3></div>
+            <pre id="curl-snippet" class="terminal terminal-sm"></pre>
+          </div>
+        </section>
+
+        <!-- 5. Live Inference Playground -->
+        <section id="view-playground" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Live Inference Playground</h3>
+              <span class="hint">POST /v1/chat/completions (edge reverse gRPC &amp; 3rd-party upstream)</span>
+            </div>
+            <div class="playground">
+              <div class="form-row">
+                <label for="model-select">Target Model</label>
+                <select id="model-select"><option value="">No models available</option></select>
+              </div>
+              <div class="form-row">
+                <label for="prompt-input">Prompt</label>
+                <textarea id="prompt-input" rows="4" placeholder="Ask any local edge model or configured upstream API..."></textarea>
+              </div>
+              <div class="action-row">
+                <button id="send-btn" class="btn btn-primary">Send Stream</button>
+                <button id="stop-btn" class="btn btn-danger" disabled>Stop (Cancel)</button>
+              </div>
+              <pre id="infer-output" class="terminal"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. Hub & Agent Logs -->
+        <section id="view-logs" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <h3>Hub &amp; Agent Runtime Logs</h3>
+              <div class="action-row">
+                <select id="log-source-select">
+                  <option value="hub">Hub Server Logs</option>
+                </select>
+                <button id="fetch-logs-btn" class="btn btn-primary">Refresh Logs</button>
+              </div>
+            </div>
+            <pre id="logs-terminal" class="terminal terminal-lg">Select Hub or an online Agent to view logs.</pre>
+          </div>
+        </section>
+
+        <!-- 7. Dynamic Third-Party Extension Container -->
+        <section id="view-ext" class="view-pane hidden">
+          <iframe id="ext-frame" class="ext-frame" title="Extension Module"></iframe>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Login Modal -->
+  <div id="login-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>Sign In to AILoom Hub</h3>
+      <p class="hint">Use admin credentials or an API Key to access protected management APIs.</p>
+      <div class="form-row">
+        <label>Username</label>
+        <input id="login-user" placeholder="admin" />
+      </div>
+      <div class="form-row">
+        <label>Password</label>
+        <input id="login-pass" type="password" placeholder="Password" />
+      </div>
+      <div class="divider">OR</div>
+      <div class="form-row">
+        <label>API Key (Bearer Token)</label>
+        <input id="login-key" type="password" placeholder="sk-ailoom-..." />
+      </div>
+      <div id="login-err" class="err-text"></div>
+      <div class="action-row">
+        <button id="login-submit-btn" class="btn btn-primary">Sign In</button>
+        <button id="login-cancel-btn" class="btn btn-ghost">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

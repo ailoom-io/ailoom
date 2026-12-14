@@ -1,0 +1,36 @@
+# Binaries
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test & coverage
+*.test
+*.out
+coverage.txt
+
+# Local configs & secrets (never commit real certs or keys)
+configs/*.yaml
+!configs/*.example.yaml
+configs/*.json
+!configs/*.example.json
+certs/
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+
+# Local runtime data (weights, hub state, logs)
+models/
+data/
+logs/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

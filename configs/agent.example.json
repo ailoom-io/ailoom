@@ -1,0 +1,57 @@
+{
+  "node_id": "edge-gpu-01",
+  "hub_addr": "127.0.0.1:9443",
+  "log_file": "logs/agent.log",
+  "role": "cloud",
+  "capabilities": ["infer", "deploy", "actions"],
+  "gpu_allow": [0],
+  "docker": {
+    "enabled": true,
+    "model_root": "./models"
+  },
+  "k8s": {
+    "enabled": false,
+    "namespace": "ailoom",
+    "model_host_path": "/data/models",
+    "runtime_class": "nvidia",
+    "image_pull_policy": "IfNotPresent",
+    "rollout_timeout_sec": 300
+  },
+  "labels": {
+    "env": "local"
+  },
+  "tls": {
+    "mode": "tls",
+    "ca_cert_file": "certs/ca.crt",
+    "cert_file": "certs/agent.crt",
+    "key_file": "certs/agent.key",
+    "server_name": "hub.ailoom.local"
+  },
+  "telemetry": {
+    "driver": "auto",
+    "timeout_sec": 3
+  },
+  "ai_backends": [
+    {
+      "name": "ollama-local",
+      "engine": "ollama",
+      "protocol": "openai_http",
+      "endpoint": "http://127.0.0.1:11434",
+      "models": ["qwen2.5:14b"],
+      "max_concurrency": 4
+    }
+  ],
+  "actions": [
+    {
+      "name": "gpu_status",
+      "description": "Query local NVIDIA GPU utilization and VRAM",
+      "command": [
+        "nvidia-smi",
+        "--query-gpu=utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader"
+      ],
+      "timeout_sec": 5,
+      "max_output_bytes": 16384
+    }
+  ]
+}

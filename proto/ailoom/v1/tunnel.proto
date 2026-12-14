@@ -1,0 +1,225 @@
+syntax = "proto3";
+
+package ailoom.v1;
+
+option go_package = "github.com/ailoom-io/ailoom/gen/go/ailoom/v1;ailoomv1";
+
+// TunnelService is exposed by ailoom-hub.
+// Edge nodes (ailoom-agent) initiate outbound-only mTLS connections to Hub
+// and keep separate streams for control/telemetry and AI inference workloads.
+service TunnelService {
+  // ControlStream handles node registration, heartbeats, GPU telemetry,
+  // model lifecycle management, and whitelisted local actions.
+  rpc ControlStream(stream AgentControlFrame) returns (stream HubControlFrame);
+
+  // InferenceStream carries streaming AI inference requests and token/chunk
+  // responses separately from ControlStream to avoid head-of-line blocking.
+  rpc InferenceStream(stream InferenceAgentFrame) returns (stream InferenceHubFrame);
+}
+
+// ---------- Control Plane Messages ----------
+
+message AgentControlFrame {
+  string request_id = 1;
+  int64 timestamp_unix_ms = 2;
+
+  oneof payload {
+    RegisterNodeRequest register = 10;
+    Heartbeat heartbeat = 11;
+    ActionResult action_result = 12;
+    DeployProgress deploy_progress = 13;
+    DeployResult deploy_result = 14;
+  }
+}
+
+message HubControlFrame {
+  string request_id = 1;
+  int64 timestamp_unix_ms = 2;
+  int32 timeout_ms = 3;
+
+  oneof payload {
+    RegisterNodeAck register_ack = 10;
+    Ping ping = 11;
+    InvokeActionRequest invoke_action = 12;
+    DeployModelRequest deploy_model = 13;
+    CancelRequest cancel = 14;
+    UnloadModelRequest unload_model = 15;
+  }
+}
+
+// NodeRole 表达节点的可信与运维边界，而不是物理位置或硬件类型。
+// EDGE:  现场侧节点，可能断网、资源受限；默认承接本地时延敏感流量。
+// CLOUD: 中心侧节点，网络与供电稳定；默认作为部署目标、溢出与灾备。
+// 注意:  不装 Agent 的推理服务属于外部端点，不是 Node。
+// 零值取权限更小的 EDGE，任何未赋值场景都退到最保守角色。
+enum NodeRole {
+  NODE_ROLE_EDGE = 0;
+  NODE_ROLE_CLOUD = 1;
+}
+
+message RegisterNodeRequest {
+  string node_id = 1;
+  string agent_version = 2;
+  map<string, string> labels = 3;          // e.g. gpu=rtx4090, env=lab
+  repeated ModelDescriptor models = 4;     // Local AI models currently available
+  repeated ActionDescriptor actions = 5;   // Whitelisted actions declared locally
+  NodeRole role = 6;                       // edge | cloud
+  repeated string capabilities = 7;        // infer | deploy | actions
+  repeated int32 gpu_allow = 8;            // 授权卡池；空表示全部卡
+}
+
+message RegisterNodeAck {
+  bool accepted = 1;
+  string message = 2;
+  int32 heartbeat_interval_sec = 3;
+}
+
+message Heartbeat {
+  string node_id = 1;
+  repeated GpuMetrics gpus = 2;
+  int32 active_inferences = 3;
+  // 实例存活快照：Agent 每次心跳上报全部推理实例，Hub 覆盖式更新，
+  // 使实例级 unhealthy 状态能在心跳周期内反映到路由与 UI。
+  repeated ModelDescriptor models = 4;
+  // models_reported 标记本次心跳是否携带完整实例快照。
+  // 未上报（旧 Agent）时 Hub 保留已有实例；上报且列表为空表示实例已全部注销。
+  bool models_reported = 5;
+}
+
+message Ping {
+  int64 seq = 1;
+}
+
+message GpuMetrics {
+  int32 index = 1;
+  string name = 2;
+  uint64 vram_used_mb = 3;
+  uint64 vram_total_mb = 4;
+  float utilization_percent = 5;
+  float temperature_c = 6;
+}
+
+// InferenceProtocol 描述推理实例对外暴露的接口协议。
+// UNSPECIFIED 按 openai_http 处理，保证旧 Agent 与旧配置行为不变。
+enum InferenceProtocol {
+  INFERENCE_PROTOCOL_UNSPECIFIED = 0;
+  INFERENCE_PROTOCOL_OPENAI_HTTP = 1;
+  INFERENCE_PROTOCOL_TRITON_V2 = 2;
+}
+
+// ModelDescriptor 描述节点上的一个推理实例（而不是单个模型）。
+// 一个 Agent 可声明多个实例，Hub 侧展示、路由与熔断都按实例粒度进行。
+message ModelDescriptor {
+  string model_id = 1;        // 主模型（= models[0]，保留旧字段以兼容旧 Agent）
+  string backend = 2;         // 兼容旧字段：等价于 engine
+  string status = 3;          // ready, starting, unhealthy, stopped
+  string instance_id = 4;     // 实例标识：<node_id>/<backend_name>，节点内唯一
+  string engine = 5;          // vllm | ollama | triton | llama_cpp | custom
+  string endpoint = 6;        // 实例地址，仅用于展示，Hub 不直连
+  int32 max_concurrency = 7;  // 实例并发上限
+  repeated string models = 8; // 实例承载的全部模型
+  InferenceProtocol protocol = 9;
+}
+
+message ActionDescriptor {
+  string name = 1;
+  string description = 2;
+  repeated string param_names = 3;
+}
+
+message InvokeActionRequest {
+  string action_name = 1;
+  map<string, string> params = 2;
+}
+
+message ActionResult {
+  int32 exit_code = 1;
+  string stdout = 2;         // Truncated by agent to configured max bytes
+  string stderr = 3;
+  string error_message = 4;
+}
+
+message DeployModelRequest {
+  string model_id = 1;
+  string source_url = 2;     // Registry/mirror URL; weights are never pushed over gRPC
+  string sha256 = 3;         // Mandatory integrity verification digest
+  string backend = 4;
+  map<string, string> options = 5;
+  string engine = 6;         // 执行引擎：vllm | ollama | triton | llamacpp | custom
+  repeated int32 gpus = 7;   // 指定卡；空表示在授权池内自选
+  int32 port = 8;            // 节点本地监听端口；0 表示由 Agent 分配
+  // 副本序号：同一部署在同一节点可能出现多个副本，Agent 用它区分容器名与实例标识。
+  int32 replica_index = 9;
+}
+
+message UnloadModelRequest {
+  string model_id = 1;
+  bool purge_runtime = 2;    // true 表示连容器/进程一起删除
+  int32 replica_index = 3;   // 副本序号，与 DeployModelRequest.replica_index 对应
+}
+
+message DeployResult {
+  string model_id = 1;
+  bool ok = 2;
+  string runtime = 3;        // docker | process | simulated
+  string instance_id = 4;    // 容器 ID / PID
+  string error = 5;
+  int32 assigned_gpus = 6;
+  // 实例的节点本地监听端口；Hub 用它派生推理实例地址，使部署结果可被路由。
+  int32 port = 7;
+}
+
+message DeployProgress {
+  string model_id = 1;
+  string stage = 2;          // downloading, verifying, loading, ready, failed
+  float progress_percent = 3;
+  string message = 4;
+}
+
+message CancelRequest {
+  string target_request_id = 1;
+  string reason = 2;
+}
+
+// ---------- Inference Plane Messages ----------
+
+message InferenceHubFrame {
+  string request_id = 1;
+
+  oneof payload {
+    InferenceStart start = 10;
+    bytes input_chunk = 11;
+    bool end_of_input = 12;
+    CancelRequest cancel = 13;
+  }
+}
+
+message InferenceStart {
+  string model_id = 1;
+  string endpoint_path = 2;            // e.g. /v1/chat/completions
+  map<string, string> headers = 3;
+  bytes initial_body = 4;
+  int32 timeout_ms = 5;
+  // Hub 选定的实例；为空时 Agent 按 model_id 自行挑选（兼容旧 Hub）。
+  string instance_id = 6;
+}
+
+message InferenceAgentFrame {
+  string request_id = 1;
+
+  oneof payload {
+    InferenceResponseHeader header = 10;
+    bytes output_chunk = 11;           // Token / SSE chunk
+    InferenceEnd end = 12;
+  }
+}
+
+message InferenceResponseHeader {
+  int32 status_code = 1;
+  map<string, string> headers = 2;
+}
+
+message InferenceEnd {
+  string error_message = 1;
+  uint64 duration_ms = 2;
+}

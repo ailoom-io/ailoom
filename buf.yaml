@@ -1,0 +1,9 @@
+version: v2
+modules:
+  - path: proto
+lint:
+  ignore_only:
+    # NodeRole 零值刻意取 NODE_ROLE_EDGE（权限更小的角色），
+    # 使任何未赋值场景退到最保守行为，而非依赖显式声明。
+    ENUM_ZERO_VALUE_SUFFIX:
+      - proto/ailoom/v1/tunnel.proto

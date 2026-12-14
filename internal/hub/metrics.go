@@ -1,0 +1,366 @@
+package hub
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/ailoom-io/ailoom/internal/logging"
+	"github.com/ailoom-io/ailoom/internal/protocol"
+)
+
+const (
+	metricsSampleInterval = 15 * time.Second // 采样周期
+	metricsHistoryPoints  = 120              // 15s × 120 = 最近 30 分钟
+	latencyWindowSize     = 500              // 时延环形窗口长度
+	latencySLAMillis      = 3000             // 推理 P95 时延 SLA
+	gpuOverloadPercent    = 90.0             // GPU 过载阈值
+	gpuOverloadStreak     = 3                // 连续 3 个采样点超阈值才告警
+	latencySLASampleMin   = 20               // 少于该样本数不做 SLA 判定
+)
+
+// nodeSample 是一个采样点上单个节点的聚合指标。
+type nodeSample struct {
+	GPUUtil     float64 `json:"gpu_util"`
+	VRAMUsedMB  uint64  `json:"vram_used_mb"`
+	VRAMTotalMB uint64  `json:"vram_total_mb"`
+	Inflight    int64   `json:"inflight"`
+}
+
+type metricSample struct {
+	TS    int64                 `json:"ts"`
+	Nodes map[string]nodeSample `json:"nodes"`
+}
+
+// latencySample 记录一次推理调用的端到端耗时（流式请求为整个流的时长）。
+type latencySample struct {
+	TS     int64  `json:"ts"`
+	Model  string `json:"model"`
+	Target string `json:"target"` // node:<id> 或 endpoint:<name>
+	Millis int64  `json:"millis"`
+	OK     bool   `json:"ok"`
+}
+
+type latencySummary struct {
+	Samples  int   `json:"samples"`
+	P50      int64 `json:"p50_ms"`
+	P95      int64 `json:"p95_ms"`
+	P99      int64 `json:"p99_ms"`
+	Avg      int64 `json:"avg_ms"`
+	SLAMs    int64 `json:"sla_ms"`
+	Breached bool  `json:"sla_breached"`
+}
+
+type nodeSeries struct {
+	NodeID     string    `json:"node_id"`
+	GPUUtil    []float64 `json:"gpu_util"`     // -1 表示该采样点节点不在线
+	Inflight   []int64   `json:"inflight"`     // -1 同上
+	VRAMUsedMB []int64   `json:"vram_used_mb"` // -1 同上
+}
+
+type metricSeries struct {
+	Timestamps []int64      `json:"timestamps"`
+	Nodes      []nodeSeries `json:"nodes"`
+}
+
+type metricKPIs struct {
+	OnlineNodes     int     `json:"online_nodes"`
+	AvgGPUUtil      float64 `json:"avg_gpu_util"`
+	VRAMUsedMB      uint64  `json:"vram_used_mb"`
+	VRAMTotalMB     uint64  `json:"vram_total_mb"`
+	Inflight        int64   `json:"inflight"`
+	LatencyP50      int64   `json:"latency_p50_ms"`
+	LatencyP95      int64   `json:"latency_p95_ms"`
+	LatencySamples  int     `json:"latency_samples"`
+	FiringAlerts    int     `json:"firing_alerts"`
+	EndpointsOnline int     `json:"endpoints_online"`
+	EndpointsTotal  int     `json:"endpoints_total"`
+}
+
+type metricsSnapshot struct {
+	SampledAt         string         `json:"sampled_at"`
+	SampleIntervalSec int            `json:"sample_interval_sec"`
+	SampleCount       int            `json:"sample_count"`
+	KPIs              metricKPIs     `json:"kpis"`
+	Series            metricSeries   `json:"series"`
+	Latency           latencySummary `json:"latency"`
+}
+
+// MetricsCollector 用内存环形结构维护节点资源曲线与推理时延窗口，
+// 并在采样时评估 GPU 过载 / 时延 SLA 两类告警。
+type MetricsCollector struct {
+	mu       sync.Mutex
+	registry *Registry
+	store    *StateStore
+	alerts   *AlertManager
+	logger   *logging.Logger
+
+	samples   []metricSample
+	latencies []latencySample
+	overload  map[string]int // nodeID → 连续过载采样次数
+}
+
+func NewMetricsCollector(registry *Registry, store *StateStore, alerts *AlertManager, logger *logging.Logger) *MetricsCollector {
+	return &MetricsCollector{
+		registry: registry,
+		store:    store,
+		alerts:   alerts,
+		logger:   logger,
+		overload: make(map[string]int),
+	}
+}
+
+// Run 启动周期采样与告警评估，随 Hub 上下文退出。
+func (m *MetricsCollector) Run(ctx context.Context) {
+	m.collect()
+	ticker := time.NewTicker(metricsSampleInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.collect()
+			m.evaluateGPUOverload()
+			m.evaluateLatencySLA()
+		}
+	}
+}
+
+func (m *MetricsCollector) collect() {
+	nodes := m.registry.List()
+	sample := metricSample{
+		TS:    time.Now().UnixMilli(),
+		Nodes: make(map[string]nodeSample, len(nodes)),
+	}
+	for _, info := range nodes {
+		util, used, total := gpuTotals(info)
+		sample.Nodes[info.NodeID] = nodeSample{
+			GPUUtil:     util,
+			VRAMUsedMB:  used,
+			VRAMTotalMB: total,
+			Inflight:    info.ActiveInferences,
+		}
+	}
+	m.mu.Lock()
+	m.samples = append(m.samples, sample)
+	if len(m.samples) > metricsHistoryPoints {
+		m.samples = m.samples[len(m.samples)-metricsHistoryPoints:]
+	}
+	m.mu.Unlock()
+}
+
+// RecordLatency 追加一次推理耗时样本（derived P95 由快照计算）。
+func (m *MetricsCollector) RecordLatency(model, target string, millis int64, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.latencies = append(m.latencies, latencySample{
+		TS:     time.Now().UnixMilli(),
+		Model:  model,
+		Target: target,
+		Millis: millis,
+		OK:     ok,
+	})
+	if len(m.latencies) > latencyWindowSize {
+		m.latencies = m.latencies[len(m.latencies)-latencyWindowSize:]
+	}
+}
+
+func (m *MetricsCollector) evaluateGPUOverload() {
+	m.mu.Lock()
+	var latest metricSample
+	if len(m.samples) > 0 {
+		latest = m.samples[len(m.samples)-1]
+	}
+	type fire struct {
+		node   string
+		streak int
+	}
+	var fires []fire
+	var resolves []string
+	for nodeID := range m.overload {
+		if _, online := latest.Nodes[nodeID]; !online {
+			delete(m.overload, nodeID)
+			resolves = append(resolves, nodeID)
+		}
+	}
+	for nodeID, s := range latest.Nodes {
+		if s.GPUUtil >= gpuOverloadPercent {
+			m.overload[nodeID]++
+			if m.overload[nodeID] == gpuOverloadStreak {
+				fires = append(fires, fire{node: nodeID, streak: m.overload[nodeID]})
+			}
+			continue
+		}
+		if m.overload[nodeID] > 0 {
+			m.overload[nodeID] = 0
+			resolves = append(resolves, nodeID)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, f := range fires {
+		m.alerts.Raise(AlertGPUOverload, f.node, "warning",
+			fmt.Sprintf("node %s GPU utilization >= %.0f%% for %d consecutive samples", f.node, gpuOverloadPercent, f.streak))
+	}
+	for _, nodeID := range resolves {
+		m.alerts.Resolve(AlertGPUOverload, nodeID)
+	}
+}
+
+func (m *MetricsCollector) evaluateLatencySLA() {
+	summary := m.LatencySummary()
+	if summary.Samples < latencySLASampleMin {
+		return
+	}
+	if summary.P95 > latencySLAMillis {
+		m.alerts.Raise(AlertLatencySLA, "cluster", "warning",
+			fmt.Sprintf("inference P95 latency %dms exceeds SLA %dms (%d samples)", summary.P95, latencySLAMillis, summary.Samples))
+		return
+	}
+	m.alerts.Resolve(AlertLatencySLA, "cluster")
+}
+
+func (m *MetricsCollector) LatencySummary() latencySummary {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return latencySummaryLocked(m.latencies)
+}
+
+func latencySummaryLocked(samples []latencySample) latencySummary {
+	summary := latencySummary{Samples: len(samples), SLAMs: latencySLAMillis}
+	if len(samples) == 0 {
+		return summary
+	}
+	values := make([]int64, 0, len(samples))
+	var sum int64
+	for _, s := range samples {
+		values = append(values, s.Millis)
+		sum += s.Millis
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	summary.P50 = percentile(values, 50)
+	summary.P95 = percentile(values, 95)
+	summary.P99 = percentile(values, 99)
+	summary.Avg = sum / int64(len(values))
+	summary.Breached = summary.Samples >= latencySLASampleMin && summary.P95 > latencySLAMillis
+	return summary
+}
+
+func percentile(sorted []int64, p float64) int64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(float64(len(sorted)-1) * p / 100.0)
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+// Snapshot 生成前端所需的曲线、KPI 与时延分位数。
+func (m *MetricsCollector) Snapshot() metricsSnapshot {
+	m.mu.Lock()
+	samples := make([]metricSample, len(m.samples))
+	copy(samples, m.samples)
+	latency := latencySummaryLocked(m.latencies)
+	m.mu.Unlock()
+
+	snapshot := metricsSnapshot{
+		SampledAt:         time.Now().UTC().Format(time.RFC3339),
+		SampleIntervalSec: int(metricsSampleInterval / time.Second),
+		SampleCount:       len(samples),
+		Latency:           latency,
+	}
+	snapshot.Series.Timestamps = make([]int64, 0, len(samples))
+	nodeIDs := make(map[string]struct{})
+	for _, s := range samples {
+		snapshot.Series.Timestamps = append(snapshot.Series.Timestamps, s.TS)
+		for id := range s.Nodes {
+			nodeIDs[id] = struct{}{}
+		}
+	}
+	ordered := make([]string, 0, len(nodeIDs))
+	for id := range nodeIDs {
+		ordered = append(ordered, id)
+	}
+	sort.Strings(ordered)
+
+	for _, id := range ordered {
+		series := nodeSeries{
+			NodeID:     id,
+			GPUUtil:    make([]float64, len(samples)),
+			Inflight:   make([]int64, len(samples)),
+			VRAMUsedMB: make([]int64, len(samples)),
+		}
+		for i, s := range samples {
+			n, ok := s.Nodes[id]
+			if !ok {
+				series.GPUUtil[i] = -1
+				series.Inflight[i] = -1
+				series.VRAMUsedMB[i] = -1
+				continue
+			}
+			series.GPUUtil[i] = n.GPUUtil
+			series.Inflight[i] = n.Inflight
+			series.VRAMUsedMB[i] = int64(n.VRAMUsedMB)
+		}
+		snapshot.Series.Nodes = append(snapshot.Series.Nodes, series)
+	}
+
+	// KPI 取最后一个采样点（实时值），时延取滚动窗口分位数。
+	online := m.registry.List()
+	snapshot.KPIs.OnlineNodes = len(online)
+	var utilSum float64
+	var utilCount int
+	for _, info := range online {
+		util, used, total := gpuTotals(info)
+		if len(info.GPUs) > 0 {
+			utilSum += util
+			utilCount++
+		}
+		snapshot.KPIs.VRAMUsedMB += used
+		snapshot.KPIs.VRAMTotalMB += total
+		snapshot.KPIs.Inflight += info.ActiveInferences
+	}
+	if utilCount > 0 {
+		snapshot.KPIs.AvgGPUUtil = utilSum / float64(utilCount)
+	}
+	snapshot.KPIs.LatencyP50 = latency.P50
+	snapshot.KPIs.LatencyP95 = latency.P95
+	snapshot.KPIs.LatencySamples = latency.Samples
+	snapshot.KPIs.FiringAlerts = m.alerts.Counts()["firing"]
+	for _, ep := range m.store.ListEndpoints() {
+		snapshot.KPIs.EndpointsTotal++
+		if ep.Status == "online" {
+			snapshot.KPIs.EndpointsOnline++
+		}
+	}
+	return snapshot
+}
+
+func gpuTotals(info protocol.NodeInfo) (avgUtil float64, usedMB, totalMB uint64) {
+	for _, g := range info.GPUs {
+		avgUtil += float64(g.UtilizationPercent)
+		usedMB += g.VRAMUsedMB
+		totalMB += g.VRAMTotalMB
+	}
+	if len(info.GPUs) > 0 {
+		avgUtil /= float64(len(info.GPUs))
+	}
+	return avgUtil, usedMB, totalMB
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.metrics.Snapshot())
+}
