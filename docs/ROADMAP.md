@@ -395,7 +395,7 @@ pending ──下发──▶ deploying ──ack ok──▶ running
 
 ```bash
 # 部署
-curl -s -X POST http://127.0.0.1:8080/api/v1/deployments \
+curl -s -X POST http://127.0.0.1:9800/api/v1/deployments \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"name":"qwen-prod","model_id":"qwen2.5:7b","target_node":"auto","backend":"ollama"}'
 
@@ -403,7 +403,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/deployments \
 docker ps --filter name=ailoom-
 
 # 卸载
-curl -s -X DELETE "http://127.0.0.1:8080/api/v1/deployments?id=dep-xxxx" -H "Authorization: Bearer $KEY"
+curl -s -X DELETE "http://127.0.0.1:9800/api/v1/deployments?id=dep-xxxx" -H "Authorization: Bearer $KEY"
 ```
 
 ---

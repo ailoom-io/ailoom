@@ -162,7 +162,7 @@ func LoadHubConfig(path string) (*HubConfig, error) {
 		cfg.GRPCListenAddr = "0.0.0.0:9443"
 	}
 	if cfg.HTTPListenAddr == "" {
-		cfg.HTTPListenAddr = "0.0.0.0:8080"
+		cfg.HTTPListenAddr = "0.0.0.0:9800"
 	}
 	if cfg.HeartbeatIntervalSec <= 0 {
 		cfg.HeartbeatIntervalSec = 15

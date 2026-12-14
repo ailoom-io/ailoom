@@ -49,7 +49,7 @@ AILoom 默认启用 **TLS 1.3 mTLS（双向认证）**，无需手动敲 `openss
 ```json
 {
   "grpc_listen_addr": "0.0.0.0:9443",
-  "http_listen_addr": "0.0.0.0:8080",
+  "http_listen_addr": "0.0.0.0:9800",
   "heartbeat_interval_sec": 15,
   "tls": {
     "mode": "tls",
@@ -235,7 +235,7 @@ rules:
 ## 5. 使用 Web 管理台与 API 调用
 
 ### 5.1 Web 管理台
-启动 Hub 后，直接访问 `http://<hub-ip>:8080/`：
+启动 Hub 后，直接访问 `http://<hub-ip>:9800/`：
 1. 点击右上角 **API Key**，输入 `hub.json` 中配置的密钥（仅保存在浏览器 `sessionStorage`）。
 2. 查看在线边缘节点、加速器显存进度条、模型列表。
 3. 点击节点上的 **Run: `<action>`** 触发白名单命令，或在右侧 **Live Inference Playground** 进行流式对话测试（支持点击 **Stop** 即时取消本地推理）。
@@ -246,10 +246,10 @@ rules:
 ```bash
 # 查看所有可用模型（包含边缘节点模型和第三方 Upstream 模型）
 curl -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
-  http://127.0.0.1:8080/v1/models
+  http://127.0.0.1:9800/v1/models
 
 # 流式推理调用（自动路由到对应边缘节点或云端 Upstream）
-curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
+curl -N -X POST http://127.0.0.1:9800/v1/chat/completions \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{
@@ -262,7 +262,7 @@ curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
 ### 5.3 触发远程白名单 Action
 
 ```bash
-curl -X POST http://127.0.0.1:8080/api/v1/nodes/edge-gpu-01/actions \
+curl -X POST http://127.0.0.1:9800/api/v1/nodes/edge-gpu-01/actions \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{"action": "gpu_status", "params": {}}'
@@ -274,7 +274,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/nodes/edge-gpu-01/actions \
 
 ```bash
 # 登记（会立即探测一次 {base_url}/v1/models）
-curl -X POST http://127.0.0.1:8080/api/v1/endpoints \
+curl -X POST http://127.0.0.1:9800/api/v1/endpoints \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{
@@ -285,16 +285,16 @@ curl -X POST http://127.0.0.1:8080/api/v1/endpoints \
   }'
 
 # 只探测不登记
-curl -X POST http://127.0.0.1:8080/api/v1/endpoints \
+curl -X POST http://127.0.0.1:9800/api/v1/endpoints \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{"base_url": "http://10.0.0.5:8000", "test": true}'
 
 # 列表 / 删除
 curl -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
-  http://127.0.0.1:8080/api/v1/endpoints
+  http://127.0.0.1:9800/api/v1/endpoints
 curl -X DELETE -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
-  "http://127.0.0.1:8080/api/v1/endpoints?id=ep-xxxxxxxx"
+  "http://127.0.0.1:9800/api/v1/endpoints?id=ep-xxxxxxxx"
 ```
 
 外部端点每 30s 探测一次，`offline` 不参与路由；`models` 留空表示「接受任意模型」。
@@ -305,7 +305,7 @@ curl -X DELETE -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
 
 ```bash
 # 在 2 个可部署节点上各起一个副本（strategy=spread 跨节点打散），灰度权重 100
-curl -X POST http://127.0.0.1:8080/api/v1/deployments \
+curl -X POST http://127.0.0.1:9800/api/v1/deployments \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{
@@ -329,13 +329,13 @@ curl -X POST http://127.0.0.1:8080/api/v1/deployments \
 
 ```bash
 # 权重调到 0：该部署的副本暂时不接流量（快速回退，不删除部署）
-curl -X POST http://127.0.0.1:8080/api/v1/deployments/weight \
+curl -X POST http://127.0.0.1:9800/api/v1/deployments/weight \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{"id": "dep-xxxxxxxx", "weight": 0}'
 
 # 滚动重启：逐个副本「卸载 → 按原落点重新拉起」
-curl -X POST http://127.0.0.1:8080/api/v1/deployments/restart \
+curl -X POST http://127.0.0.1:9800/api/v1/deployments/restart \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" \
   -d '{"id": "dep-xxxxxxxx"}'
@@ -350,12 +350,12 @@ curl -X POST http://127.0.0.1:8080/api/v1/deployments/restart \
 ```bash
 # 资源曲线（15s 采样，保留最近 30 分钟）+ 时延 P50/P95/P99
 curl -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
-  http://127.0.0.1:8080/api/v1/metrics
+  http://127.0.0.1:9800/api/v1/metrics
 
 # 告警列表 / 确认告警
 curl -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
-  http://127.0.0.1:8080/api/v1/alerts
-curl -X POST http://127.0.0.1:8080/api/v1/alerts/ack \
+  http://127.0.0.1:9800/api/v1/alerts
+curl -X POST http://127.0.0.1:9800/api/v1/alerts/ack \
   -H "Authorization: Bearer sk-ailoom-replace-with-strong-secret" \
   -H "Content-Type: application/json" -d '{"id": "alert-xxxxxxxx"}'
 ```
@@ -379,4 +379,4 @@ X-AILoom-Endpoint-ID（强制外部端点）
 ## 6. 生产部署建议（Nginx / SLB）
 
 - **gRPC 端口（`:9443`）**：如果前端有 Nginx 或云厂商负载均衡，请使用 **四层 TCP 透传（Nginx `stream` 模块或云 NLB）**，让 `ailoom-hub` 直接终结 mTLS 握手。
-- **HTTP 网关端口（`:8080`）**：建议前置 HTTPS 反代，并关闭响应缓冲（Nginx 配置 `proxy_buffering off;`）以保证 SSE 流式 Token 低延迟输出。
+- **HTTP 网关端口（`:9800`）**：建议前置 HTTPS 反代，并关闭响应缓冲（Nginx 配置 `proxy_buffering off;`）以保证 SSE 流式 Token 低延迟输出。

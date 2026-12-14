@@ -20,7 +20,7 @@ if not exist "certs\hub.crt" (
 
 echo ==================================================
 echo   Starting AILoom Hub
-echo   Web Dashboard: http://127.0.0.1:8080
+echo   Web Dashboard: http://127.0.0.1:9800
 echo   gRPC Listen  : 0.0.0.0:9443 (mTLS)
 echo ==================================================
 "bin\ailoom-hub.exe" -config "configs\hub.json"

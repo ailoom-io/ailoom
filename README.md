@@ -56,7 +56,7 @@ go build -o bin/ailoom-agent ./cmd/ailoom-agent
 ./bin/ailoom-agent -config configs/agent.json
 ```
 
-Open `http://127.0.0.1:8080/` in your browser, click **API Key**, and enter the key configured in `hub.json`.
+Open `http://127.0.0.1:9800/` in your browser, click **API Key**, and enter the key configured in `hub.json`.
 
 ## Documentation
 
