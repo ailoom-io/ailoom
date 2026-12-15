@@ -25,11 +25,17 @@ import (
 
 const Version = "0.1.0-dev"
 
+type adminSession struct {
+	Username  string
+	Role      string
+	ExpiresAt time.Time
+}
+
 type Server struct {
-	cfg       *config.HubConfig
-	creds     credentials.TransportCredentials
-	registry  *Registry
-	upstreams *upstreamRouter
+	cfg          *config.HubConfig
+	creds        credentials.TransportCredentials
+	registry     *Registry
+	upstreams    *upstreamRouter
 	store        *StateStore
 	logger       *logging.Logger
 	limiter      *rateLimiter
@@ -40,21 +46,24 @@ type Server struct {
 	endpointClient *http.Client
 
 	sessMu        sync.RWMutex
-	adminSessions map[string]time.Time
+	adminSessions map[string]adminSession
 
 	runCtxMu sync.RWMutex
 	runCtx   context.Context
 
-	mux     *http.ServeMux
-	grpcSrv *grpc.Server
-	httpSrv *http.Server
+	mux      *http.ServeMux
+	adminMux *http.ServeMux
+	grpcSrv  *grpc.Server
+	httpSrv  *http.Server
+	adminSrv *http.Server
 
 	extMu      sync.RWMutex
 	webModules []extension.WebModule
 
-	addrMu   sync.RWMutex
-	grpcAddr string
-	httpAddr string
+	addrMu    sync.RWMutex
+	grpcAddr  string
+	httpAddr  string
+	adminAddr string
 }
 
 func New(cfg *config.HubConfig) (*Server, error) {
@@ -79,7 +88,16 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		_ = logger.Close()
 		return nil, err
 	}
+	if err := seedInitialAdmin(store, cfg, logger); err != nil {
+		_ = logger.Close()
+		return nil, err
+	}
 	mux := http.NewServeMux()
+	splitAdmin := strings.TrimSpace(cfg.AdminListenAddr) != ""
+	adminMux := mux
+	if splitAdmin {
+		adminMux = http.NewServeMux()
+	}
 	registry := NewRegistry()
 	alerts := NewAlertManager(store, logger)
 	s := &Server{
@@ -94,8 +112,9 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		alerts:         alerts,
 		metrics:        NewMetricsCollector(registry, store, alerts, logger),
 		endpointClient: &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
-		adminSessions:  make(map[string]time.Time),
+		adminSessions:  make(map[string]adminSession),
 		mux:            mux,
+		adminMux:       adminMux,
 	}
 
 	grpcOpts := []grpc.ServerOption{
@@ -112,20 +131,36 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	s.grpcSrv = grpc.NewServer(grpcOpts...)
 	ailoomv1.RegisterTunnelServiceServer(s.grpcSrv, &tunnelService{hub: s})
 
+	// 数据面路由（推理出口）始终挂在 http_listen_addr 上。
 	mux.HandleFunc("/healthz", s.handleHealth)
-	mux.HandleFunc("/api/v1/status", s.handleStatus)
-	mux.HandleFunc("/api/v1/extensions", s.handleListExtensions)
-	mux.HandleFunc("/api/v1/nodes", s.handleListNodes)
-	mux.HandleFunc("/api/v1/nodes/", s.handleNodeSubroutes)
-	s.registerAdminRoutes(mux)
 	mux.HandleFunc("/v1/models", s.handleOpenAIModels)
 	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
-	mux.Handle("/", http.FileServer(http.FS(web.FS)))
+
+	// 控制面路由（Web 管理台与 /api/v1/*）：
+	// 未配置 admin_listen_addr 时复用同一端口；配置后独立到 admin_listen_addr 实现内外网物理隔离。
+	if splitAdmin {
+		adminMux.HandleFunc("/healthz", s.handleHealth)
+		adminMux.HandleFunc("/v1/models", s.handleOpenAIModels)
+		adminMux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	}
+	adminMux.HandleFunc("/api/v1/status", s.handleStatus)
+	adminMux.HandleFunc("/api/v1/extensions", s.handleListExtensions)
+	adminMux.HandleFunc("/api/v1/nodes", s.handleListNodes)
+	adminMux.HandleFunc("/api/v1/nodes/", s.handleNodeSubroutes)
+	s.registerAdminRoutes(adminMux)
+	adminMux.Handle("/", http.FileServer(http.FS(web.FS)))
 
 	s.httpSrv = &http.Server{
 		Addr:              cfg.HTTPListenAddr,
 		Handler:           s.authMiddleware(mux),
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if splitAdmin {
+		s.adminSrv = &http.Server{
+			Addr:              cfg.AdminListenAddr,
+			Handler:           s.authMiddleware(adminMux),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 	}
 	return s, nil
 }
@@ -154,6 +189,18 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid API key or admin session required"})
 			return
 		}
+		// 首次登录未修改默认密码前，禁止访问除改密/登出/状态之外的管理面与推理接口。
+		if sess, ok := s.lookupAdminSession(token); ok {
+			if user, uok := s.store.FindUser(sess.Username); uok && user.MustChangePassword {
+				if path != "/api/v1/auth/password" && path != "/api/v1/auth/logout" && path != "/api/v1/auth/status" {
+					writeJSON(w, http.StatusForbidden, map[string]any{
+						"error":                "password change required on first login",
+						"must_change_password": true,
+					})
+					return
+				}
+			}
+		}
 		// 仅对通过管理面签发的 Key 生效 QPS 限制；配置文件内置 Key 与管理员会话不限流。
 		// 桶 key 用记录 ID 而不是明文 secret，避免内存长期持有密钥。
 		if rec, ok := s.store.FindAPIKeyByHash(HashAPIKey(token)); ok && rec.QPSLimit > 0 {
@@ -179,6 +226,19 @@ func extractAPIKey(r *http.Request) string {
 	return ""
 }
 
+func (s *Server) lookupAdminSession(token string) (adminSession, bool) {
+	if token == "" {
+		return adminSession{}, false
+	}
+	s.sessMu.RLock()
+	sess, ok := s.adminSessions[token]
+	s.sessMu.RUnlock()
+	if !ok || !time.Now().Before(sess.ExpiresAt) {
+		return adminSession{}, false
+	}
+	return sess, true
+}
+
 func (s *Server) isValidCredential(candidate string) bool {
 	if candidate == "" {
 		return false
@@ -192,18 +252,45 @@ func (s *Server) isValidCredential(candidate string) bool {
 	if _, ok := s.store.FindAPIKeyByHash(HashAPIKey(candidate)); ok {
 		return true
 	}
-	s.sessMu.RLock()
-	exp, ok := s.adminSessions[candidate]
-	s.sessMu.RUnlock()
-	if ok && time.Now().Before(exp) {
+	if _, ok := s.lookupAdminSession(candidate); ok {
 		return true
 	}
 	return false
 }
 
-// RegisterHTTPRoute mounts a custom backend route on Hub's unified HTTP server.
+// seedInitialAdmin 在状态库尚无用户时初始化管理员账号：
+// 1. 若配置了 admin_username/admin_password，导入并仅对弱默认密码要求首次改密；
+// 2. 否则当开启持久化 state_file 时，自动生成默认 admin / admin123 并强制首次改密。
+func seedInitialAdmin(store *StateStore, cfg *config.HubConfig, logger *logging.Logger) error {
+	if len(store.ListUsers()) > 0 {
+		return nil
+	}
+	if cfg.Auth.AdminUsername != "" && cfg.Auth.AdminPassword != "" {
+		mustChange := isDefaultWeakPassword(cfg.Auth.AdminPassword)
+		seeded, err := store.EnsureInitialAdmin(cfg.Auth.AdminUsername, cfg.Auth.AdminPassword, mustChange)
+		if err != nil {
+			return err
+		}
+		if seeded && mustChange {
+			logger.Warnf("seeded admin account username=%q with default password; password change is required on first login", cfg.Auth.AdminUsername)
+		}
+		return nil
+	}
+	if cfg.StateFile != "" {
+		seeded, err := store.EnsureInitialAdmin(defaultAdminUsername, defaultAdminPassword, true)
+		if err != nil {
+			return err
+		}
+		if seeded {
+			logger.Warnf("initialized default admin account username=%q password=%q (must change password on first login)", defaultAdminUsername, defaultAdminPassword)
+		}
+	}
+	return nil
+}
+
+// RegisterHTTPRoute mounts a custom backend route on Hub's control-plane HTTP server.
 func (s *Server) RegisterHTTPRoute(pattern string, handler http.Handler) {
-	s.mux.Handle(pattern, handler)
+	s.adminMux.Handle(pattern, handler)
 }
 
 // RegisterWebModule mounts a third-party static UI bundle under /ext/<id>/
@@ -217,7 +304,7 @@ func (s *Server) RegisterWebModule(mod extension.WebModule) error {
 		mod.EntryPath = prefix
 	}
 	if mod.Assets != nil {
-		s.mux.Handle(prefix, http.StripPrefix(prefix, http.FileServer(http.FS(mod.Assets))))
+		s.adminMux.Handle(prefix, http.StripPrefix(prefix, http.FileServer(http.FS(mod.Assets))))
 	}
 	s.extMu.Lock()
 	s.webModules = append(s.webModules, mod)
@@ -242,6 +329,15 @@ func (s *Server) HTTPAddr() string {
 	return s.httpAddr
 }
 
+func (s *Server) AdminAddr() string {
+	s.addrMu.RLock()
+	defer s.addrMu.RUnlock()
+	if s.adminAddr != "" {
+		return s.adminAddr
+	}
+	return s.httpAddr
+}
+
 func (s *Server) Run(ctx context.Context) error {
 	grpcLis, err := net.Listen("tcp", s.cfg.GRPCListenAddr)
 	if err != nil {
@@ -252,14 +348,31 @@ func (s *Server) Run(ctx context.Context) error {
 		_ = grpcLis.Close()
 		return err
 	}
+	var adminLis net.Listener
+	if s.adminSrv != nil {
+		adminLis, err = net.Listen("tcp", s.cfg.AdminListenAddr)
+		if err != nil {
+			_ = httpLis.Close()
+			_ = grpcLis.Close()
+			return err
+		}
+	}
 
 	s.addrMu.Lock()
 	s.grpcAddr = grpcLis.Addr().String()
 	s.httpAddr = httpLis.Addr().String()
+	if adminLis != nil {
+		s.adminAddr = adminLis.Addr().String()
+	}
 	s.addrMu.Unlock()
 
-	s.logger.Infof("starting version=%s grpc_listen=%s http_listen=%s security=%s http_auth=%v",
-		Version, s.grpcAddr, s.httpAddr, s.creds.Info().SecurityProtocol, s.isAuthEnabled())
+	if adminLis != nil {
+		s.logger.Infof("starting version=%s grpc_listen=%s http_listen=%s admin_listen=%s security=%s http_auth=%v",
+			Version, s.grpcAddr, s.httpAddr, s.adminAddr, s.creds.Info().SecurityProtocol, s.isAuthEnabled())
+	} else {
+		s.logger.Infof("starting version=%s grpc_listen=%s http_listen=%s security=%s http_auth=%v",
+			Version, s.grpcAddr, s.httpAddr, s.creds.Info().SecurityProtocol, s.isAuthEnabled())
+	}
 	if !s.isAuthEnabled() {
 		s.logger.Warnf("auth is disabled; configure auth.api_keys or auth.admin_username/admin_password before exposing publicly")
 	}
@@ -274,7 +387,7 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.runEndpointHealthLoop(ctx)
 	go s.runSessionCleanupLoop(ctx)
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		if err := s.grpcSrv.Serve(grpcLis); err != nil {
 			errCh <- err
@@ -285,6 +398,13 @@ func (s *Server) Run(ctx context.Context) error {
 			errCh <- err
 		}
 	}()
+	if s.adminSrv != nil && adminLis != nil {
+		go func() {
+			if err := s.adminSrv.Serve(adminLis); err != nil && err != http.ErrServerClosed {
+				errCh <- err
+			}
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -292,10 +412,16 @@ func (s *Server) Run(ctx context.Context) error {
 		s.grpcSrv.GracefulStop()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if s.adminSrv != nil {
+			_ = s.adminSrv.Shutdown(shutdownCtx)
+		}
 		return s.httpSrv.Shutdown(shutdownCtx)
 	case err := <-errCh:
 		s.grpcSrv.Stop()
 		_ = s.httpSrv.Close()
+		if s.adminSrv != nil {
+			_ = s.adminSrv.Close()
+		}
 		return err
 	}
 }
@@ -325,8 +451,8 @@ func (s *Server) runSessionCleanupLoop(ctx context.Context) {
 
 func (s *Server) pruneExpiredSessions(now time.Time) {
 	s.sessMu.Lock()
-	for tok, exp := range s.adminSessions {
-		if !now.Before(exp) {
+	for tok, sess := range s.adminSessions {
+		if !now.Before(sess.ExpiresAt) {
 			delete(s.adminSessions, tok)
 		}
 	}
@@ -456,6 +582,16 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, _ *http.Request) {
 		OwnedBy string `json:"owned_by"`
 	}
 	models := make([]modelEntry, 0)
+	for _, svc := range s.store.ListServices() {
+		if !svc.Enabled {
+			continue
+		}
+		models = append(models, modelEntry{
+			ID:      svc.Name,
+			Object:  "model",
+			OwnedBy: "service:" + svc.ID,
+		})
+	}
 	for _, node := range s.registry.List() {
 		for _, m := range node.Models {
 			// owned_by 指向实例，便于调用方辨别同模型的多实例
@@ -536,8 +672,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2) 第三方 API 上游命中优先于节点路由（保持既有行为）。
+	// 1.5) 统一对外服务层（逻辑模型路由）：按统一名称路由并改写 model，支持跨来源权重分流与兜底。
 	targetNode := r.Header.Get("X-AILoom-Node-ID")
+	if targetNode == "" && envelope.Model != "" {
+		if svc, ok := s.store.FindServiceByName(envelope.Model); ok && svc.Enabled {
+			s.forwardUnifiedService(w, r, svc, body)
+			return
+		}
+	}
+
+	// 2) 第三方 API 上游命中优先于节点路由（保持既有行为）。
 	if targetNode == "" {
 		if upCfg, ok := s.upstreams.Match(envelope.Model); ok {
 			s.upstreams.Forward(w, r, upCfg, body)

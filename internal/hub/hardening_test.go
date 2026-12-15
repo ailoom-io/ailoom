@@ -2,9 +2,13 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -151,8 +155,8 @@ func TestLoginRateLimitAndSessionPrune(t *testing.T) {
 
 	// Verify expired sessions are pruned.
 	srv.sessMu.Lock()
-	srv.adminSessions["sess-expired"] = time.Now().Add(-time.Minute)
-	srv.adminSessions["sess-active"] = time.Now().Add(time.Hour)
+	srv.adminSessions["sess-expired"] = adminSession{Username: "admin", Role: "admin", ExpiresAt: time.Now().Add(-time.Minute)}
+	srv.adminSessions["sess-active"] = adminSession{Username: "admin", Role: "admin", ExpiresAt: time.Now().Add(time.Hour)}
 	srv.sessMu.Unlock()
 
 	srv.pruneExpiredSessions(time.Now())
@@ -163,6 +167,89 @@ func TestLoginRateLimitAndSessionPrune(t *testing.T) {
 	srv.sessMu.RUnlock()
 	if expiredStill || !activeStill {
 		t.Fatalf("unexpected session prune result: expiredStill=%v activeStill=%v", expiredStill, activeStill)
+	}
+}
+
+func TestDefaultAdminForcedPasswordChangeAndPersistence(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "hub-state.json")
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	handler := srv.authMiddleware(srv.mux)
+
+	// 1. Default admin/admin123 logs in with must_change_password=true.
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		bytes.NewBufferString(`{"username":"admin","password":"admin123"}`))
+	loginReq.RemoteAddr = "127.0.0.1:50000"
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("default admin login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Token              string `json:"token"`
+		MustChangePassword bool   `json:"must_change_password"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+	if loginResp.Token == "" || !loginResp.MustChangePassword {
+		t.Fatalf("expected token and must_change_password=true, got %+v", loginResp)
+	}
+
+	// 2. Accessing normal management APIs before changing password must be blocked (403).
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	statusRec := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 before password change, got %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+
+	// 3. Change password via /api/v1/auth/password.
+	pwReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password",
+		bytes.NewBufferString(`{"current_password":"admin123","new_password":"Str0ng!NewPass2026"}`))
+	pwReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	pwRec := httptest.NewRecorder()
+	handler.ServeHTTP(pwRec, pwReq)
+	if pwRec.Code != http.StatusOK {
+		t.Fatalf("password change failed: %d %s", pwRec.Code, pwRec.Body.String())
+	}
+
+	// 4. Normal API is now allowed (200) and state file never contains plaintext password.
+	statusRec2 := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec2, statusReq)
+	if statusRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 after password change, got %d", statusRec2.Code)
+	}
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	if strings.Contains(string(rawState), "Str0ng!NewPass2026") || strings.Contains(string(rawState), "admin123") {
+		t.Fatalf("state file leaked plaintext password")
+	}
+
+	// 5. After Hub restart, new password works without forced change and old default is rejected.
+	srv2, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New restart: %v", err)
+	}
+	if _, ok := srv2.store.VerifyUserPassword("admin", "admin123"); ok {
+		t.Fatal("old default password should no longer work after change")
+	}
+	u, ok := srv2.store.VerifyUserPassword("admin", "Str0ng!NewPass2026")
+	if !ok || u.MustChangePassword {
+		t.Fatalf("expected persisted new password with must_change_password=false, got ok=%v user=%+v", ok, u)
 	}
 }
 
@@ -195,6 +282,188 @@ func TestOpenAIModelsSkipsOfflineEndpoints(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "m-up") || strings.Contains(body, "m-down") {
 		t.Fatalf("expected only online endpoint models, got: %s", body)
+	}
+}
+
+func TestModelUploadDownloadAndFormatCompatibility(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "hub-state.json")
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+
+	// 1. Upload a GGUF file -> computes SHA-256 and stores file.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("file", "demo-q4.gguf")
+	_, _ = fw.Write([]byte("gguf-binary-bytes"))
+	_ = mw.WriteField("name", "demo-q4")
+	_ = mw.WriteField("version", "v1.0")
+	_ = mw.WriteField("format", "gguf")
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/models/upload", &body)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upRec := httptest.NewRecorder()
+	srv.handleUploadModel(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var uploaded RegisteredModel
+	_ = json.Unmarshal(upRec.Body.Bytes(), &uploaded)
+	if uploaded.Format != "gguf" || uploaded.SourceType != "upload" || uploaded.SHA256 == "" || uploaded.SizeBytes != 17 {
+		t.Fatalf("unexpected uploaded model: %+v", uploaded)
+	}
+
+	// 2. Download returns exact bytes.
+	dlRec := httptest.NewRecorder()
+	srv.handleDownloadModel(dlRec, httptest.NewRequest(http.MethodGet, "/api/v1/models/download?id="+uploaded.ID, nil))
+	if dlRec.Code != http.StatusOK || dlRec.Body.String() != "gguf-binary-bytes" {
+		t.Fatalf("download failed: %d %q", dlRec.Code, dlRec.Body.String())
+	}
+
+	// 3. Incompatible engine (gguf + vllm) must be rejected with 400.
+	badDepRec := httptest.NewRecorder()
+	srv.handleAdminDeployments(badDepRec, httptest.NewRequest(http.MethodPost, "/api/v1/deployments",
+		bytes.NewBufferString(`{"name":"bad-svc","model_id":"demo-q4","engine":"vllm"}`)))
+	if badDepRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for gguf+vllm, got %d: %s", badDepRec.Code, badDepRec.Body.String())
+	}
+
+	// 4. Source detection for HuggingFace / HF-Mirror / ModelScope.
+	if detectSourceType("https://huggingface.co/Qwen/Qwen2.5") != "huggingface" ||
+		detectSourceType("https://hf-mirror.com/Qwen/Qwen2.5") != "hf_mirror" ||
+		detectSourceType("https://modelscope.cn/models/Qwen/Qwen2.5") != "modelscope" {
+		t.Fatal("source type auto-detection failed")
+	}
+}
+
+func TestUnifiedServiceModelRewriteAndFallback(t *testing.T) {
+	// Mock fallback upstream server verifying that model was rewritten from "chat-default" -> "deepseek-chat".
+	var gotModel string
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel = body.Model
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-1","choices":[{"message":{"content":"hello from fallback"}}]}`))
+	}))
+	defer upSrv.Close()
+
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		TLS:            security.Config{Mode: security.ModeInsecure},
+		Upstreams: []config.UpstreamConfig{
+			{Name: "deepseek-cloud", BaseURL: upSrv.URL, Models: []string{"deepseek-chat"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+
+	// Create unified service: Priority 1 = offline node, Priority 2 = deepseek-cloud (rewrite model).
+	createRec := httptest.NewRecorder()
+	srv.handleAdminServices(createRec, httptest.NewRequest(http.MethodPost, "/api/v1/services", bytes.NewBufferString(`{
+		"name": "chat-default",
+		"description": "local first, cloud fallback",
+		"targets": [
+			{"type":"node","target_id":"offline-node","target_model":"qwen-local","priority":1,"weight":100},
+			{"type":"upstream","target_id":"deepseek-cloud","target_model":"deepseek-chat","priority":2,"weight":100}
+		]
+	}`)))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create service failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+
+	// Exposed in /v1/models as service:svc-xxxx.
+	modelsRec := httptest.NewRecorder()
+	srv.handleOpenAIModels(modelsRec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if !strings.Contains(modelsRec.Body.String(), `"id":"chat-default"`) {
+		t.Fatalf("expected chat-default in /v1/models: %s", modelsRec.Body.String())
+	}
+
+	// Call /v1/chat/completions with unified name "chat-default" -> falls back to deepseek-cloud with rewritten model.
+	chatRec := httptest.NewRecorder()
+	srv.handleChatCompletions(chatRec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"chat-default","messages":[{"role":"user","content":"hi"}]}`)))
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("unified service chat failed: %d %s", chatRec.Code, chatRec.Body.String())
+	}
+	if gotModel != "deepseek-chat" {
+		t.Fatalf("expected rewritten model deepseek-chat, got %q", gotModel)
+	}
+	if chatRec.Header().Get("X-AILoom-Service") != "chat-default" {
+		t.Fatalf("expected X-AILoom-Service header, got %q", chatRec.Header().Get("X-AILoom-Service"))
+	}
+
+	// Verify aggregate health reports "degraded" (P1 offline, P2 fallback available).
+	listRec := httptest.NewRecorder()
+	srv.handleAdminServices(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/services", nil))
+	var listed struct {
+		Services []serviceWithHealth `json:"services"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listed)
+	if len(listed.Services) != 1 || listed.Services[0].Health != "degraded" || listed.Services[0].AvailableTargets != 1 {
+		t.Fatalf("expected degraded with 1/2 available targets, got %+v", listed.Services)
+	}
+}
+
+func TestSplitAdminAndInferencePorts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr:  "127.0.0.1:0",
+		HTTPListenAddr:  "127.0.0.1:0",
+		AdminListenAddr: "127.0.0.1:0",
+		TLS:             security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.HTTPAddr() == "" || srv.AdminAddr() == "" || srv.AdminAddr() == srv.HTTPAddr() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for split ports")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Inference port exposes /v1/models and /healthz, but NOT /api/v1/status.
+	if resp, err := http.Get("http://" + srv.HTTPAddr() + "/v1/models"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("inference port /v1/models failed: err=%v resp=%v", err, resp)
+	} else {
+		resp.Body.Close()
+	}
+	if resp, err := http.Get("http://" + srv.HTTPAddr() + "/api/v1/status"); err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for /api/v1/status on inference-only port, got err=%v code=%v", err, resp.StatusCode)
+	} else {
+		resp.Body.Close()
+	}
+
+	// Admin port exposes /api/v1/status and Web Dashboard.
+	if resp, err := http.Get("http://" + srv.AdminAddr() + "/api/v1/status"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin port /api/v1/status failed: err=%v resp=%v", err, resp)
+	} else {
+		resp.Body.Close()
 	}
 }
 

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -16,13 +17,37 @@ import (
 	"github.com/ailoom-io/ailoom/internal/config"
 )
 
+const (
+	defaultAdminUsername = "admin"
+	defaultAdminPassword = "admin123"
+	passwordPBKDF2Iter   = 210000
+	passwordSaltBytes    = 16
+	passwordHashBytes    = 32
+)
+
+// UserRecord 表示一个管理面账号（数组结构，预留多用户与角色扩展能力）。
+// 密码只存随机盐 + PBKDF2-SHA256 哈希，绝不明文落盘。
+type UserRecord struct {
+	ID                 string `json:"id"`
+	Username           string `json:"username"`
+	Role               string `json:"role"` // admin | viewer（当前默认 admin）
+	PasswordSalt       string `json:"password_salt"`
+	PasswordHash       string `json:"password_hash"`
+	MustChangePassword bool   `json:"must_change_password"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
+}
+
 type RegisteredModel struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Version     string `json:"version"`
-	Framework   string `json:"framework"` // ollama, vllm, pytorch, onnx, custom
+	Format      string `json:"format"`                // gguf | safetensors | onnx | ollama | custom
+	SourceType  string `json:"source_type,omitempty"` // upload | huggingface | hf_mirror | modelscope | url | local
 	SourceURL   string `json:"source_url,omitempty"`
 	SHA256      string `json:"sha256,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
+	FileName    string `json:"file_name,omitempty"`
 	Description string `json:"description,omitempty"`
 	CreatedAt   string `json:"created_at"`
 }
@@ -49,6 +74,7 @@ type ServiceDeployment struct {
 	Engine     string `json:"engine,omitempty"`  // vllm | ollama | triton | llamacpp | custom
 	GPUs       []int  `json:"gpus,omitempty"`    // 指定卡；空表示授权池内自选
 	Replicas   int    `json:"replicas"`
+	SourceURL  string `json:"source_url,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
 	Runtime    string `json:"runtime,omitempty"`     // docker | process | simulated
 	InstanceID string `json:"instance_id,omitempty"` // 容器 ID / PID（取首个副本，便于旧 UI 展示）
@@ -156,9 +182,33 @@ type ExternalEndpoint struct {
 	CreatedAt     string            `json:"created_at"`
 }
 
+// ServiceTarget 描述统一对外服务的一条路由目标（节点/部署/第三方上游/外部端点）。
+// Priority 数字越小越优先（同优先级按 Weight 加权分流，低优先级作故障兜底）。
+type ServiceTarget struct {
+	Type        string `json:"type"`                   // node | deployment | upstream | endpoint
+	TargetID    string `json:"target_id,omitempty"`    // node_id / deployment_id / upstream_name / endpoint_id；node 类型留空表示自动调度
+	TargetModel string `json:"target_model,omitempty"` // 转发时改写的目标模型名；空则沿用原请求 model
+	Priority    int    `json:"priority"`               // 1 为最高优先级
+	Weight      int    `json:"weight"`                 // 权重 1-100，默认 100
+}
+
+// UnifiedService 是统一对外服务（逻辑模型路由层）：对外暴露一个稳定名称，
+// 将请求按优先级/权重路由并自动改写 model 名到任意后端来源。
+type UnifiedService struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Enabled     bool            `json:"enabled"`
+	Targets     []ServiceTarget `json:"targets"`
+	CreatedAt   string          `json:"created_at"`
+	UpdatedAt   string          `json:"updated_at"`
+}
+
 type persistentState struct {
+	Users       []UserRecord            `json:"users,omitempty"`
 	Models      []RegisteredModel       `json:"models"`
 	Deployments []ServiceDeployment     `json:"deployments"`
+	Services    []UnifiedService        `json:"services,omitempty"`
 	APIKeys     []APIKeyRecord          `json:"api_keys"`
 	Upstreams   []config.UpstreamConfig `json:"upstreams"`
 	Endpoints   []ExternalEndpoint      `json:"endpoints"`
@@ -177,8 +227,10 @@ func NewStateStore(filePath string, initialUpstreams []config.UpstreamConfig) (*
 	st := &StateStore{
 		filePath: filePath,
 		state: persistentState{
+			Users:       []UserRecord{},
 			Models:      []RegisteredModel{},
 			Deployments: []ServiceDeployment{},
+			Services:    []UnifiedService{},
 			APIKeys:     []APIKeyRecord{},
 			Upstreams:   append([]config.UpstreamConfig(nil), initialUpstreams...),
 			Endpoints:   []ExternalEndpoint{},
@@ -261,6 +313,28 @@ func (s *StateStore) AddModel(m RegisteredModel) RegisteredModel {
 	s.state.Models = append(s.state.Models, m)
 	s.saveLocked()
 	return m
+}
+
+func (s *StateStore) GetModel(id string) (RegisteredModel, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.state.Models {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return RegisteredModel{}, false
+}
+
+func (s *StateStore) FindModelByName(nameOrID string) (RegisteredModel, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.state.Models {
+		if m.ID == nameOrID || m.Name == nameOrID {
+			return m, true
+		}
+	}
+	return RegisteredModel{}, false
 }
 
 func (s *StateStore) DeleteModel(id string) bool {
@@ -582,6 +656,79 @@ func (s *StateStore) DeleteEndpoint(id string) bool {
 	return false
 }
 
+func cloneService(svc UnifiedService) UnifiedService {
+	if len(svc.Targets) > 0 {
+		svc.Targets = append([]ServiceTarget(nil), svc.Targets...)
+	}
+	return svc
+}
+
+func (s *StateStore) ListServices() []UnifiedService {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]UnifiedService, len(s.state.Services))
+	for i, svc := range s.state.Services {
+		out[i] = cloneService(svc)
+	}
+	return out
+}
+
+func (s *StateStore) FindServiceByName(name string) (UnifiedService, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, svc := range s.state.Services {
+		if svc.Name == name {
+			return cloneService(svc), true
+		}
+	}
+	return UnifiedService{}, false
+}
+
+func (s *StateStore) SaveService(svc UnifiedService) UnifiedService {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	svc = cloneService(svc)
+	now := time.Now().UTC().Format(time.RFC3339)
+	for i, existing := range s.state.Services {
+		sameID := svc.ID != "" && existing.ID == svc.ID
+		sameName := svc.ID == "" && existing.Name == svc.Name
+		if !sameID && !sameName {
+			continue
+		}
+		svc.ID = existing.ID
+		if svc.CreatedAt == "" {
+			svc.CreatedAt = existing.CreatedAt
+		}
+		svc.UpdatedAt = now
+		s.state.Services[i] = svc
+		s.saveLocked()
+		return cloneService(svc)
+	}
+	if svc.ID == "" {
+		svc.ID = "svc-" + shortRandID()
+	}
+	if svc.CreatedAt == "" {
+		svc.CreatedAt = now
+	}
+	svc.UpdatedAt = now
+	s.state.Services = append(s.state.Services, svc)
+	s.saveLocked()
+	return cloneService(svc)
+}
+
+func (s *StateStore) DeleteService(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, svc := range s.state.Services {
+		if svc.ID == id {
+			s.state.Services = append(s.state.Services[:i], s.state.Services[i+1:]...)
+			s.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
 func (s *StateStore) ListAlerts() []Alert {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -610,4 +757,119 @@ func longRandToken() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// isDefaultWeakPassword 判断密码是否为需要强制修改的默认/占位弱密码。
+func isDefaultWeakPassword(pw string) bool {
+	switch strings.ToLower(strings.TrimSpace(pw)) {
+	case defaultAdminPassword, "admin", "123456", "12345678", "password", "change-me-strong-password":
+		return true
+	default:
+		return false
+	}
+}
+
+func hashPassword(password string) (saltHex, hashHex string, err error) {
+	salt := make([]byte, passwordSaltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return "", "", err
+	}
+	dk, err := pbkdf2.Key(sha256.New, password, salt, passwordPBKDF2Iter, passwordHashBytes)
+	if err != nil {
+		return "", "", err
+	}
+	return hex.EncodeToString(salt), hex.EncodeToString(dk), nil
+}
+
+func verifyPasswordHash(password, saltHex, hashHex string) bool {
+	salt, err := hex.DecodeString(saltHex)
+	if err != nil || len(salt) == 0 {
+		return false
+	}
+	want, err := hex.DecodeString(hashHex)
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	got, err := pbkdf2.Key(sha256.New, password, salt, passwordPBKDF2Iter, len(want))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// EnsureInitialAdmin 在尚未持久化任何用户时写入初始管理员账号。
+// 若已有用户记录则不做任何覆盖，确保已修改的密码永久生效。
+func (s *StateStore) EnsureInitialAdmin(username, password string, mustChange bool) (seeded bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.state.Users) > 0 {
+		return false, nil
+	}
+	saltHex, hashHex, err := hashPassword(password)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	s.state.Users = append(s.state.Users, UserRecord{
+		ID:                 "usr-" + shortRandID(),
+		Username:           username,
+		Role:               "admin",
+		PasswordSalt:       saltHex,
+		PasswordHash:       hashHex,
+		MustChangePassword: mustChange,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	})
+	s.saveLocked()
+	return true, nil
+}
+
+func (s *StateStore) ListUsers() []UserRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]UserRecord, len(s.state.Users))
+	copy(out, s.state.Users)
+	return out
+}
+
+func (s *StateStore) FindUser(username string) (UserRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.state.Users {
+		if subtle.ConstantTimeCompare([]byte(u.Username), []byte(username)) == 1 {
+			return u, true
+		}
+	}
+	return UserRecord{}, false
+}
+
+func (s *StateStore) VerifyUserPassword(username, password string) (UserRecord, bool) {
+	u, ok := s.FindUser(username)
+	if !ok {
+		return UserRecord{}, false
+	}
+	if !verifyPasswordHash(password, u.PasswordSalt, u.PasswordHash) {
+		return UserRecord{}, false
+	}
+	return u, true
+}
+
+func (s *StateStore) UpdateUserPassword(username, newPassword string) error {
+	saltHex, hashHex, err := hashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Users {
+		if subtle.ConstantTimeCompare([]byte(s.state.Users[i].Username), []byte(username)) == 1 {
+			s.state.Users[i].PasswordSalt = saltHex
+			s.state.Users[i].PasswordHash = hashHex
+			s.state.Users[i].MustChangePassword = false
+			s.state.Users[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			s.saveLocked()
+			return nil
+		}
+	}
+	return fmt.Errorf("user %q not found", username)
 }

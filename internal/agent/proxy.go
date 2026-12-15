@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,19 +21,33 @@ const instanceUnhealthyWindow = 30 * time.Second
 
 // backendInstance 是一个推理实例的运行时状态（引擎 + 地址 + 并发信号量 + 健康度）。
 type backendInstance struct {
-	id  string
-	cfg config.AIBackendConfig
-	sem chan struct{}
+	id           string
+	cfg          config.AIBackendConfig
+	sem          chan struct{}
+	autoDiscover bool // models 留空且为 lmstudio/ollama/vllm 时自动探测 /v1/models
 
-	mu         sync.RWMutex
-	status     string // ready | unhealthy
-	lastErr    string
-	retryAfter time.Time
+	mu               sync.RWMutex
+	status           string // ready | unhealthy
+	lastErr          string
+	retryAfter       time.Time
+	discoveredModels []string
+}
+
+func (i *backendInstance) currentModels() []string {
+	i.mu.RLock()
+	discovered := i.discoveredModels
+	i.mu.RUnlock()
+	if len(discovered) > 0 {
+		out := make([]string, len(discovered))
+		copy(out, discovered)
+		return out
+	}
+	return i.cfg.EffectiveModels()
 }
 
 // snapshot 生成上报给 Hub 的实例描述，Hub 据此展示与路由。
 func (i *backendInstance) snapshot() *ailoomv1.ModelDescriptor {
-	models := i.cfg.EffectiveModels()
+	models := i.currentModels()
 	engine := i.cfg.EffectiveEngine()
 
 	i.mu.RLock()
@@ -130,11 +145,88 @@ func newNodeInstance(nodeID string, b config.AIBackendConfig) *backendInstance {
 	if limit <= 0 {
 		limit = 4
 	}
+	eng := strings.ToLower(strings.TrimSpace(b.Engine))
+	autoDiscover := len(b.Models) == 0 && (eng == "lmstudio" || eng == "ollama" || eng == "vllm")
 	return &backendInstance{
-		id:  b.InstanceID(nodeID),
-		cfg: b,
-		sem: make(chan struct{}, limit),
+		id:           b.InstanceID(nodeID),
+		cfg:          b,
+		sem:          make(chan struct{}, limit),
+		autoDiscover: autoDiscover,
 	}
+}
+
+// RefreshDiscoveredModels 为未手写 models 的本地推理后端（如 LM Studio http://127.0.0.1:1234）
+// 探测 /v1/models，实时同步当前已加载模型到内存路由表与心跳快照。
+func (p *LocalAIProxy) RefreshDiscoveredModels(ctx context.Context) {
+	p.mu.RLock()
+	targets := make([]*backendInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		if inst.autoDiscover {
+			targets = append(targets, inst)
+		}
+	}
+	p.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+
+	probeClient := &http.Client{Timeout: 2 * time.Second}
+	updatedAny := false
+	for _, inst := range targets {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		url := strings.TrimRight(inst.cfg.Endpoint, "/") + "/v1/models"
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := probeClient.Do(req)
+		cancel()
+		if err != nil {
+			continue
+		}
+		var payload struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err == nil {
+				models := make([]string, 0, len(payload.Data))
+				seen := make(map[string]struct{}, len(payload.Data))
+				for _, m := range payload.Data {
+					id := strings.TrimSpace(m.ID)
+					if id == "" {
+						continue
+					}
+					if _, dup := seen[id]; dup {
+						continue
+					}
+					seen[id] = struct{}{}
+					models = append(models, id)
+				}
+				if len(models) > 0 {
+					inst.mu.Lock()
+					inst.discoveredModels = models
+					inst.mu.Unlock()
+					updatedAny = true
+				}
+			}
+		}
+		_ = resp.Body.Close()
+	}
+	if !updatedAny {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	byModel := make(map[string][]*backendInstance, len(p.instances))
+	for _, inst := range p.instances {
+		for _, m := range inst.currentModels() {
+			byModel[m] = append(byModel[m], inst)
+		}
+	}
+	p.byModel = byModel
 }
 
 // AddInstance 在运行时注册一个推理实例（部署成功后调用）。

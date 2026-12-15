@@ -130,6 +130,11 @@ func (m *MetricsCollector) Run(ctx context.Context) {
 	}
 }
 
+// SampleNow 立即采一次节点快照（用于节点刚上线或首次上报 GPU 时立即刷新曲线）。
+func (m *MetricsCollector) SampleNow() {
+	m.collect()
+}
+
 func (m *MetricsCollector) collect() {
 	nodes := m.registry.List()
 	sample := metricSample{

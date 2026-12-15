@@ -31,6 +31,7 @@ type AuthConfig struct {
 type HubConfig struct {
 	GRPCListenAddr       string `json:"grpc_listen_addr"`
 	HTTPListenAddr       string `json:"http_listen_addr"`
+	AdminListenAddr      string `json:"admin_listen_addr,omitempty"` // 可选：配置后将 Web 管理台与 /api/v1/* 独立到该端口，http_listen_addr 仅暴露 /v1/* 推理出口
 	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
 	DeploymentTimeoutSec int    `json:"deployment_timeout_sec,omitempty"` // 等待节点部署回执的超时
 	CircuitBreakerSec    int    `json:"circuit_breaker_sec,omitempty"`    // 节点路由失败后的熔断窗口
@@ -114,9 +115,10 @@ type ActionConfig struct {
 
 // DockerConfig configures the Agent-side container runner used for model deploy/unload.
 type DockerConfig struct {
-	Enabled   bool   `json:"enabled"`
-	ModelRoot string `json:"model_root,omitempty"` // 权重根目录，容器内统一挂载为 /models
-	Network   string `json:"network,omitempty"`    // docker --network，默认 bridge
+	Enabled      bool              `json:"enabled"`
+	ModelRoot    string            `json:"model_root,omitempty"`    // 权重根目录，容器内统一挂载为 /models
+	Network      string            `json:"network,omitempty"`       // docker --network，默认 bridge
+	ModelAliases map[string]string `json:"model_aliases,omitempty"` // 模型 ID → 本地 model_root 下实际目录/文件名映射
 }
 
 // K8sConfig configures the optional Kubernetes executor.
@@ -248,9 +250,9 @@ func (c *AgentConfig) Validate() error {
 		}
 		seenBackends[b.Name] = struct{}{}
 		switch b.Engine {
-		case "", "vllm", "ollama", "triton", "llama_cpp", "llamacpp", "custom":
+		case "", "vllm", "ollama", "triton", "llama_cpp", "llamacpp", "lmstudio", "custom":
 		default:
-			return fmt.Errorf("agent config: ai_backend %q unknown engine %q (vllm|ollama|triton|llama_cpp|custom)", b.Name, b.Engine)
+			return fmt.Errorf("agent config: ai_backend %q unknown engine %q (vllm|ollama|triton|llama_cpp|lmstudio|custom)", b.Name, b.Engine)
 		}
 		switch b.Protocol {
 		case "", "openai_http", "triton_v2":

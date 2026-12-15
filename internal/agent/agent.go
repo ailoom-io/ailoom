@@ -144,6 +144,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		return ctrlStream.Send(frame)
 	}
 
+	a.proxy.RefreshDiscoveredModels(sessionCtx)
 	if err := sendCtrl(&ailoomv1.AgentControlFrame{
 		RequestId:       "register",
 		TimestampUnixMs: time.Now().UnixMilli(),
@@ -172,6 +173,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	// Start heartbeat loop (sends an immediate telemetry snapshot on connect).
 	go func() {
 		sendHeartbeat := func() bool {
+			a.proxy.RefreshDiscoveredModels(sessionCtx)
 			gpus := a.collectProtoGPUs(sessionCtx)
 			if err := sendCtrl(&ailoomv1.AgentControlFrame{
 				TimestampUnixMs: time.Now().UnixMilli(),
@@ -319,9 +321,9 @@ func (a *Agent) runControlRecvLoop(
 				deployCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 				defer cancel()
 				replicaIndex := int(req.GetReplicaIndex())
-				a.logger.Infof("deploy model=%s engine=%s replica=%d gpus=%v sha256=%q",
-					req.GetModelId(), req.GetEngine(), replicaIndex, req.GetGpus(), req.GetSha256())
-				out := a.deployer.Deploy(deployCtx, req.GetModelId(), req.GetEngine(), req.GetSha256(), req.GetGpus(), int(req.GetPort()), replicaIndex)
+				a.logger.Infof("deploy model=%s engine=%s replica=%d gpus=%v sha256=%q source=%q",
+					req.GetModelId(), req.GetEngine(), replicaIndex, req.GetGpus(), req.GetSha256(), req.GetSourceUrl())
+				out := a.deployer.Deploy(deployCtx, req.GetModelId(), req.GetSourceUrl(), req.GetEngine(), req.GetSha256(), req.GetGpus(), int(req.GetPort()), replicaIndex)
 				res := &ailoomv1.DeployResult{
 					ModelId:      req.GetModelId(),
 					Ok:           out.Err == nil,

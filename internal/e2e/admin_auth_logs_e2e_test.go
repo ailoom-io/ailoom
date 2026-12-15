@@ -141,7 +141,7 @@ func TestAdminLoginDeploymentsDynamicKeysAndHubAgentLogs(t *testing.T) {
 	}
 
 	// 3. Register model, create deployment, and issue dynamic API key.
-	rMdl := authReq(http.MethodPost, "/api/v1/models", `{"name":"qwen2.5:7b","version":"v1.0","framework":"ollama"}`)
+	rMdl := authReq(http.MethodPost, "/api/v1/models", `{"name":"qwen2.5:7b","version":"v1.0","format":"ollama"}`)
 	rMdl.Body.Close()
 	if rMdl.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 for model register, got %d", rMdl.StatusCode)

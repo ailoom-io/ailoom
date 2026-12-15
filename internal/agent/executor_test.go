@@ -2,7 +2,13 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -279,7 +285,7 @@ func TestK8sNameNormalizes(t *testing.T) {
 
 func TestBuildSpecNormalizesLlamaCppAliases(t *testing.T) {
 	for _, alias := range []string{"llama_cpp", "llamacpp", "llama.cpp"} {
-		spec, err := buildSpec("ailoom-n-m-0", "m", alias, 0, 18000, []int{0}, "/models")
+		spec, err := buildSpec("ailoom-n-m-0", "m", "m", alias, 0, 18000, []int{0}, "/models", false)
 		if err != nil {
 			t.Fatalf("buildSpec(%q) unexpected err: %v", alias, err)
 		}
@@ -289,14 +295,124 @@ func TestBuildSpecNormalizesLlamaCppAliases(t *testing.T) {
 	}
 }
 
+func TestResolveLocalRelPathSupportsAliasesAndBasename(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "my-custom-qwen4"), 0755)
+	_ = os.MkdirAll(filepath.Join(root, "Qwen4-35B-A3B"), 0755)
+
+	d := NewDeployer("edge-01", config.DockerConfig{
+		ModelRoot: root,
+		ModelAliases: map[string]string{
+			"Qwen/CustomModel": "my-custom-qwen4",
+		},
+	}, config.K8sConfig{}, nil, testLogger(t))
+
+	if rel, hit := d.resolveLocalRelPath("Qwen/CustomModel"); !hit || rel != "my-custom-qwen4" {
+		t.Fatalf("expected alias hit my-custom-qwen4, got hit=%v rel=%q", hit, rel)
+	}
+	if rel, hit := d.resolveLocalRelPath("Qwen/Qwen4-35B-A3B"); !hit || rel != "Qwen4-35B-A3B" {
+		t.Fatalf("expected basename hit Qwen4-35B-A3B, got hit=%v rel=%q", hit, rel)
+	}
+	if rel, hit := d.resolveLocalRelPath("qwen/qwen4-35b-a3b"); !hit || !strings.EqualFold(rel, "Qwen4-35B-A3B") {
+		t.Fatalf("expected case-insensitive hit Qwen4-35B-A3B, got hit=%v rel=%q", hit, rel)
+	}
+
+	spec, err := buildSpec("ailoom-w", "Qwen/CustomModel", "my-custom-qwen4", "vllm", 0, 18000, []int{0}, root, true)
+	if err != nil {
+		t.Fatalf("buildSpec: %v", err)
+	}
+	if spec.Env["HF_HUB_OFFLINE"] != "1" || spec.Env["MODELSCOPE_OFFLINE"] != "1" {
+		t.Fatalf("expected offline env flags when local hit, got %+v", spec.Env)
+	}
+	joinedArgs := strings.Join(spec.Args, " ")
+	if !strings.Contains(joinedArgs, "--model /models/my-custom-qwen4") || !strings.Contains(joinedArgs, "--served-model-name Qwen/CustomModel") {
+		t.Fatalf("unexpected vllm args: %s", joinedArgs)
+	}
+}
+
 func TestDeployerFallsBackToSimulated(t *testing.T) {
 	d := NewDeployer("edge-gpu-01", config.DockerConfig{}, config.K8sConfig{}, nil, testLogger(t))
-	out := d.Deploy(context.Background(), "qwen", "vllm", "", nil, 0, 0)
+	out := d.Deploy(context.Background(), "qwen", "", "vllm", "", nil, 0, 0)
 	if out.Err != nil {
 		t.Fatalf("simulated 降级不应报错: %v", out.Err)
 	}
 	if out.Runtime != "simulated" || out.Port <= 0 || !strings.HasPrefix(out.InstanceID, "sim-") {
 		t.Fatalf("unexpected simulated outcome: %+v", out)
+	}
+}
+
+func TestDeployerDownloadsAndReusesLocalSHA256Cache(t *testing.T) {
+	payload := []byte("fake-gguf-model-weights-v1")
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	d := NewDeployer("edge-gpu-01", config.DockerConfig{ModelRoot: root}, config.K8sConfig{}, nil, testLogger(t))
+
+	// First deploy downloads from sourceURL and verifies SHA-256.
+	out := d.Deploy(context.Background(), "qwen-test", srv.URL+"/qwen-test.gguf", "llama_cpp", wantSHA, nil, 0, 0)
+	if out.Err != nil {
+		t.Fatalf("first deploy download failed: %v", out.Err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 HTTP download, got %d", hits)
+	}
+	if _, err := os.Stat(filepath.Join(root, "qwen-test.gguf")); err != nil {
+		t.Fatalf("expected downloaded weight file: %v", err)
+	}
+
+	// Second deploy with same SHA-256 must hit local cache (0 additional downloads).
+	out2 := d.Deploy(context.Background(), "qwen-test", srv.URL+"/qwen-test.gguf", "llama_cpp", wantSHA, nil, 0, 0)
+	if out2.Err != nil {
+		t.Fatalf("second deploy cache hit failed: %v", out2.Err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected local SHA-256 cache hit with no extra download, got %d hits", hits)
+	}
+}
+
+func TestNormalizeModelDownloadURL(t *testing.T) {
+	cases := map[string]string{
+		"https://huggingface.co/Qwen/Qwen2.5-7B-GGUF/blob/main/qwen.gguf":      "https://huggingface.co/Qwen/Qwen2.5-7B-GGUF/resolve/main/qwen.gguf",
+		"https://hf-mirror.com/Qwen/Qwen2.5-7B-GGUF/blob/main/qwen.gguf":       "https://hf-mirror.com/Qwen/Qwen2.5-7B-GGUF/resolve/main/qwen.gguf",
+		"https://modelscope.cn/models/Qwen/Qwen2.5/file/view/master/qwen.gguf": "https://modelscope.cn/models/Qwen/Qwen2.5/resolve/master/qwen.gguf",
+	}
+	for in, want := range cases {
+		if got := normalizeModelDownloadURL(in); got != want {
+			t.Fatalf("normalizeModelDownloadURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLMStudioAutoDiscoversModels(t *testing.T) {
+	lmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen2.5-7b-instruct"},{"id":"deepseek-r1-8b"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer lmSrv.Close()
+
+	proxy := NewLocalAIProxy("edge-lm-01", []config.AIBackendConfig{
+		{Name: "lmstudio-local", Engine: "lmstudio", Endpoint: lmSrv.URL},
+	})
+	proxy.RefreshDiscoveredModels(context.Background())
+
+	descs := proxy.Descriptors()
+	if len(descs) != 1 || len(descs[0].GetModels()) != 2 {
+		t.Fatalf("expected 2 discovered LM Studio models, got %+v", descs)
+	}
+	if descs[0].GetModels()[0] != "qwen2.5-7b-instruct" {
+		t.Fatalf("unexpected discovered model: %+v", descs[0].GetModels())
 	}
 }
 
@@ -320,7 +436,7 @@ func TestDeployerPrefersK8sExecutor(t *testing.T) {
 		return nil
 	}
 
-	out := d.Deploy(context.Background(), "qwen", "vllm", "", nil, 18100, 0)
+	out := d.Deploy(context.Background(), "qwen", "", "vllm", "", nil, 18100, 0)
 	if out.Err != nil {
 		t.Fatalf("k8s deploy: %v", out.Err)
 	}

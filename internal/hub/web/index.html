@@ -3,25 +3,94 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AILoom Hub — Edge AI Control Plane</title>
+  <title>AILoom Hub — AI Compute &amp; Inference Gateway</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Standalone Login / First-Login Password Change Page -->
+  <div id="login-page" class="login-page hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="logo-dot logo-dot-lg"></div>
+        <h1>AILoom Hub</h1>
+        <span id="login-security-badge" class="badge badge-neutral">TLS</span>
+      </div>
+
+      <div id="login-auth-box" class="login-box">
+        <div class="login-tabs" role="tablist">
+          <button type="button" class="login-tab active" data-auth-tab="admin" role="tab" aria-selected="true">Admin Account</button>
+          <button type="button" class="login-tab" data-auth-tab="key" role="tab" aria-selected="false">API Key</button>
+        </div>
+
+        <form id="login-form" class="login-form" autocomplete="on">
+          <div id="login-pane-admin" class="login-pane">
+            <div class="form-row">
+              <label for="login-user">Username</label>
+              <input id="login-user" name="username" autocomplete="username" placeholder="admin" />
+            </div>
+            <div class="form-row">
+              <label for="login-pass">Password</label>
+              <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Enter password" />
+            </div>
+          </div>
+
+          <div id="login-pane-key" class="login-pane hidden">
+            <div class="form-row">
+              <label for="login-key">API Key (Bearer Token)</label>
+              <input id="login-key" name="api_key" type="password" autocomplete="off" placeholder="sk-ailoom-..." />
+            </div>
+          </div>
+
+          <div id="login-err" class="err-text"></div>
+
+          <button id="login-submit-btn" type="submit" class="btn btn-primary btn-block">Sign In</button>
+        </form>
+      </div>
+
+      <div id="password-change-box" class="login-box hidden">
+        <div class="pw-header">
+          <h3>Set New Password</h3>
+          <p class="hint">First-time login requires changing the default password (at least 8 characters).</p>
+        </div>
+        <form id="pw-form" class="login-form" autocomplete="off">
+          <div class="form-row">
+            <label for="pw-current">Current Password</label>
+            <input id="pw-current" type="password" placeholder="Current password" />
+          </div>
+          <div class="form-row">
+            <label for="pw-new">New Password</label>
+            <input id="pw-new" type="password" placeholder="At least 8 characters" />
+          </div>
+          <div class="form-row">
+            <label for="pw-confirm">Confirm New Password</label>
+            <input id="pw-confirm" type="password" placeholder="Re-enter new password" />
+          </div>
+          <div id="pw-err" class="err-text"></div>
+          <button id="pw-submit-btn" type="submit" class="btn btn-primary btn-block">Update Password</button>
+          <button id="pw-logout-btn" type="button" class="btn btn-ghost btn-block">Sign Out</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
     <aside class="sidebar">
       <div class="brand">
         <div class="logo-dot"></div>
         <div>
           <h1>AILoom Hub</h1>
-          <p class="subtitle">Edge AI Control Plane</p>
+          <p class="subtitle">AI Compute Gateway</p>
         </div>
       </div>
 
       <nav class="nav-list">
         <button class="nav-item active" data-view="overview">Overview</button>
-        <button class="nav-item" data-view="nodes">Edge Nodes</button>
-        <button class="nav-item" data-view="models">Models &amp; Deploy</button>
-        <button class="nav-item" data-view="serving">Serving &amp; Auth</button>
+        <button class="nav-item" data-view="nodes">Compute Nodes</button>
+        <button class="nav-item" data-view="models">Models</button>
+        <button class="nav-item" data-view="deployments">Deployments</button>
+        <button class="nav-item" data-view="services">Services</button>
+        <button class="nav-item" data-view="upstreams">Upstreams</button>
+        <button class="nav-item" data-view="keys">API Keys</button>
         <button class="nav-item" data-view="playground">Playground</button>
         <button class="nav-item" data-view="logs">System Logs</button>
       </nav>
@@ -42,7 +111,6 @@
         <h2 id="view-title">Overview</h2>
         <div class="topbar-right">
           <span id="auth-badge" class="badge badge-neutral">Auth: --</span>
-          <button id="login-open-btn" class="btn btn-secondary">Sign In</button>
           <button id="logout-btn" class="btn btn-ghost hidden">Sign Out</button>
           <button id="refresh-btn" class="btn btn-secondary">Refresh</button>
         </div>
@@ -52,7 +120,7 @@
         <!-- 1. Overview -->
         <section id="view-overview" class="view-pane">
           <div class="stats-grid">
-            <div class="stat-card"><div class="stat-label">Online Edge Nodes</div><div id="stat-nodes" class="stat-value">0</div></div>
+            <div class="stat-card"><div class="stat-label">Online Nodes</div><div id="stat-nodes" class="stat-value">0</div></div>
             <div class="stat-card"><div class="stat-label">Available Models</div><div id="stat-models" class="stat-value">0</div></div>
             <div class="stat-card"><div class="stat-label">Active Deployments</div><div id="stat-deployments" class="stat-value">0</div></div>
             <div class="stat-card"><div class="stat-label">Accelerators (GPU/NPU)</div><div id="stat-gpus" class="stat-value">0</div></div>
@@ -82,15 +150,15 @@
               <h3>Alerts</h3>
               <span id="alert-counts" class="hint">--</span>
             </div>
-            <div id="alerts-list" class="item-list"></div>
+            <div id="alerts-list" class="item-list alerts-scroll"></div>
           </div>
         </section>
 
-        <!-- 2. Edge Nodes -->
+        <!-- 2. Compute Nodes -->
         <section id="view-nodes" class="view-pane hidden">
           <div class="panel">
             <div class="panel-header">
-              <h3>Connected Edge Nodes</h3>
+              <h3>Connected Compute Nodes</h3>
               <span class="hint">Outbound mTLS gRPC · Local action whitelists are read-only</span>
             </div>
             <div id="nodes-container" class="nodes-list"></div>
@@ -104,105 +172,89 @@
           </div>
         </section>
 
-        <!-- 3. Models & Deployments -->
+        <!-- 3. Models -->
         <section id="view-models" class="view-pane hidden">
-          <div class="two-col">
-            <div class="panel">
-              <div class="panel-header"><h3>Model Registry</h3></div>
-              <div class="inline-form">
-                <input id="mdl-name" placeholder="Model name (e.g. qwen2.5:14b)" />
-                <input id="mdl-version" placeholder="Version (v1.0.0)" value="v1.0.0" />
-                <select id="mdl-framework">
-                  <option value="ollama">Ollama</option>
-                  <option value="vllm">vLLM</option>
-                  <option value="pytorch">PyTorch</option>
-                  <option value="onnx">ONNX Runtime</option>
-                  <option value="custom">Custom Worker</option>
-                </select>
-                <input id="mdl-url" placeholder="Source URL (optional)" />
-                <button id="add-model-btn" class="btn btn-primary">Register Model</button>
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Model Registry</h3>
+                <span class="hint">Upload weights or link HuggingFace / HF-Mirror / ModelScope repositories · SHA-256 verified on nodes</span>
               </div>
-              <div id="models-list" class="item-list"></div>
+              <button id="open-model-modal-btn" class="btn btn-primary">+ Register Model</button>
             </div>
-
-            <div class="panel">
-              <div class="panel-header"><h3>Service Deployments</h3></div>
-              <div class="inline-form">
-                <input id="dep-name" placeholder="Service name (e.g. prod-qwen)" />
-                <input id="dep-model" placeholder="Model ID (e.g. qwen2.5:14b)" />
-                <input id="dep-engine" placeholder="Engine (vllm/ollama/triton)" value="vllm" />
-                <input id="dep-target" placeholder="Target node (or auto)" value="auto" />
-                <input id="dep-replicas" type="number" min="1" max="32" value="1" title="副本数：auto 时按 strategy 打散到不同节点" />
-                <select id="dep-strategy" title="放置策略">
-                  <option value="spread">spread（跨节点打散）</option>
-                </select>
-                <input id="dep-weight" type="number" min="1" max="100" value="100" title="灰度权重 1-100" />
-                <input id="dep-sha" placeholder="SHA256 (optional)" />
-                <button id="add-dep-btn" class="btn btn-primary">Deploy Service</button>
-              </div>
-              <div id="deployments-list" class="item-list"></div>
-            </div>
+            <div id="models-list" class="item-list"></div>
           </div>
         </section>
 
-        <!-- 4. Serving, API Keys & 3rd-Party Upstreams -->
-        <section id="view-serving" class="view-pane hidden">
-          <div class="two-col">
-            <div class="panel">
-              <div class="panel-header"><h3>API Keys (Authentication)</h3></div>
-              <div class="inline-form">
-                <input id="key-name" placeholder="Application name (e.g. web-portal)" />
-                <input id="key-qps" type="number" value="60" placeholder="QPS Limit" />
-                <button id="create-key-btn" class="btn btn-primary">Issue API Key</button>
+        <!-- 4. Service Deployments -->
+        <section id="view-deployments" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Service Deployments</h3>
+                <span class="hint">Multi-replica placement, canary weights, rolling restart &amp; format-engine validation</span>
               </div>
-              <div id="new-key-box" class="new-key-box hidden">
-                <div class="hint">Copy this key now — it is shown only once and stored as a hash.</div>
-                <div class="action-row">
-                  <code id="new-key-value"></code>
-                  <button id="copy-new-key" class="btn btn-secondary">Copy</button>
-                </div>
-              </div>
-              <div id="keys-list" class="item-list"></div>
+              <button id="open-deploy-modal-btn" class="btn btn-primary">+ New Deployment</button>
             </div>
+            <div id="deployments-list" class="item-list"></div>
+          </div>
+        </section>
 
-            <div class="panel">
-              <div class="panel-header"><h3>3rd-Party OpenAI Upstreams</h3></div>
-              <div class="inline-form">
-                <input id="up-name" placeholder="Provider name (e.g. deepseek)" />
-                <input id="up-url" placeholder="Base URL (https://api.deepseek.com)" />
-                <input id="up-key" type="password" placeholder="Upstream API Key" />
-                <input id="up-models" placeholder="Models (comma-separated)" />
-                <div class="action-row">
-                  <button id="test-up-btn" class="btn btn-secondary">Test Connectivity</button>
-                  <button id="add-up-btn" class="btn btn-primary">Save Upstream</button>
-                </div>
-                <div id="up-probe-msg" class="hint"></div>
+        <!-- 5. Unified Services (Logical Model Routing Layer) -->
+        <section id="view-services" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Unified Services (Model Routing)</h3>
+                <span class="hint">Expose one unified model name and route with model-name rewrite, weights, and fallback across Deployments &amp; Upstreams</span>
               </div>
-              <div id="upstreams-list" class="item-list"></div>
+              <button id="open-svc-modal-btn" class="btn btn-primary">+ New Service</button>
             </div>
+            <div id="services-list" class="item-list"></div>
+          </div>
+        </section>
+
+        <!-- 6. External Upstreams (Unified List: Cloud API + Self-Hosted) -->
+        <section id="view-upstreams" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>External Upstreams</h3>
+                <span class="hint">Manage 3rd-party Cloud APIs (DeepSeek / OpenAI) and self-hosted OpenAI endpoints (vLLM / LM Studio) in one unified list</span>
+              </div>
+              <button id="open-up-modal-btn" class="btn btn-primary">+ Add Upstream</button>
+            </div>
+            <div id="upstreams-list" class="item-list"></div>
+          </div>
+        </section>
+
+        <!-- 7. API Keys & Unified Gateway Access -->
+        <section id="view-keys" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>API Keys (Authentication)</h3>
+                <span class="hint">Issue per-application Bearer keys with independent QPS rate limits for the unified OpenAI gateway</span>
+              </div>
+              <button id="open-key-modal-btn" class="btn btn-primary">+ Issue API Key</button>
+            </div>
+            <div id="new-key-box" class="new-key-box hidden">
+              <div class="hint">Copy this key now — it is shown only once and stored as a SHA-256 hash.</div>
+              <div class="action-row">
+                <code id="new-key-value"></code>
+                <button id="copy-new-key" class="btn btn-secondary">Copy</button>
+              </div>
+            </div>
+            <div id="keys-list" class="item-list"></div>
           </div>
 
           <div class="panel">
             <div class="panel-header">
-              <h3>No-Agent External Endpoints</h3>
-              <span class="hint">Register already-running vLLM / OpenAI-compatible services directly — no agent install</span>
-            </div>
-            <div class="inline-form">
-              <input id="ep-name" placeholder="Endpoint name (e.g. lab-vllm-a)" />
-              <input id="ep-url" placeholder="Base URL (http://10.0.0.5:8000)" />
-              <input id="ep-key" type="password" placeholder="API Key (optional)" />
-              <input id="ep-models" placeholder="Models (comma-separated, empty = accept any)" />
-              <div class="action-row">
-                <button id="test-ep-btn" class="btn btn-secondary">Test Connectivity</button>
-                <button id="add-ep-btn" class="btn btn-primary">Register Endpoint</button>
+              <div>
+                <h3>Unified External Service Gateway</h3>
+                <span class="hint">All sources (Upstreams → Compute Nodes / Deployments → External Endpoints) are exposed under one OpenAI API with one API Key</span>
               </div>
-              <div id="ep-probe-msg" class="hint"></div>
             </div>
-            <div id="endpoints-list" class="item-list"></div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-header"><h3>Unified Service Usage Example</h3></div>
             <pre id="curl-snippet" class="terminal terminal-sm"></pre>
           </div>
         </section>
@@ -212,7 +264,7 @@
           <div class="panel">
             <div class="panel-header">
               <h3>Live Inference Playground</h3>
-              <span class="hint">POST /v1/chat/completions (edge reverse gRPC &amp; 3rd-party upstream)</span>
+              <span class="hint">POST /v1/chat/completions (reverse gRPC nodes, external endpoints &amp; 3rd-party upstreams)</span>
             </div>
             <div class="playground">
               <div class="form-row">
@@ -221,13 +273,20 @@
               </div>
               <div class="form-row">
                 <label for="prompt-input">Prompt</label>
-                <textarea id="prompt-input" rows="4" placeholder="Ask any local edge model or configured upstream API..."></textarea>
+                <textarea id="prompt-input" rows="4" placeholder="Ask any connected node model, external endpoint, or upstream API..."></textarea>
               </div>
               <div class="action-row">
                 <button id="send-btn" class="btn btn-primary">Send Stream</button>
                 <button id="stop-btn" class="btn btn-danger" disabled>Stop (Cancel)</button>
+                <label class="inline-check"><input id="infer-raw-toggle" type="checkbox" /> Show Raw SSE</label>
+                <span id="infer-meta" class="hint"></span>
               </div>
-              <pre id="infer-output" class="terminal"></pre>
+              <details id="infer-think-box" class="think-box hidden" open>
+                <summary>Thinking / Reasoning</summary>
+                <pre id="infer-think" class="think-content"></pre>
+              </details>
+              <pre id="infer-output" class="terminal infer-answer"></pre>
+              <pre id="infer-raw" class="terminal terminal-sm hidden"></pre>
             </div>
           </div>
         </section>
@@ -256,29 +315,266 @@
     </div>
   </div>
 
-  <!-- Login Modal -->
-  <div id="login-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
-      <h3>Sign In to AILoom Hub</h3>
-      <p class="hint">Use admin credentials or an API Key to access protected management APIs.</p>
-      <div class="form-row">
-        <label>Username</label>
-        <input id="login-user" placeholder="admin" />
+  <!-- Register / Upload Model Modal -->
+  <div id="model-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3>Register Model</h3>
+        <button id="close-model-modal-btn" type="button" class="btn btn-ghost">✕</button>
       </div>
-      <div class="form-row">
-        <label>Password</label>
-        <input id="login-pass" type="password" placeholder="Password" />
+      <div class="login-tabs" role="tablist">
+        <button type="button" class="login-tab active" data-model-tab="url">From URL / Local</button>
+        <button type="button" class="login-tab" data-model-tab="upload">Upload File</button>
       </div>
-      <div class="divider">OR</div>
-      <div class="form-row">
-        <label>API Key (Bearer Token)</label>
-        <input id="login-key" type="password" placeholder="sk-ailoom-..." />
+      <form id="model-form" class="login-form">
+        <div id="mdl-pane-url" class="login-pane">
+          <div class="form-row">
+            <label for="mdl-url">Source URL (paste HuggingFace / HF-Mirror / ModelScope / Direct Link to auto-parse)</label>
+            <div class="input-with-btn">
+              <input id="mdl-url" placeholder="https://hf-mirror.com/... or https://modelscope.cn/..." />
+              <button id="parse-mdl-url-btn" type="button" class="btn btn-secondary">Auto Parse</button>
+            </div>
+            <div id="mdl-parse-hint" class="hint"></div>
+          </div>
+          <div class="form-row">
+            <label for="mdl-name">Model Name</label>
+            <input id="mdl-name" placeholder="Auto-filled from URL or enter manually" />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="mdl-version">Version</label>
+              <input id="mdl-version" value="v1.0.0" placeholder="v1.0.0" />
+            </div>
+            <div class="form-row">
+              <label for="mdl-format">Weight Format</label>
+              <select id="mdl-format">
+                <option value="gguf">GGUF</option>
+                <option value="safetensors">SafeTensors</option>
+                <option value="onnx">ONNX</option>
+                <option value="ollama">Ollama</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="mdl-sha">SHA-256 (optional — auto-detected for HF/HF-Mirror LFS files)</label>
+            <input id="mdl-sha" placeholder="64-char hex digest" />
+          </div>
+          <div class="form-row">
+            <label for="mdl-desc">Description (optional)</label>
+            <input id="mdl-desc" placeholder="Notes about quantization or usage" />
+          </div>
+        </div>
+
+        <div id="mdl-pane-upload" class="login-pane hidden">
+          <div class="form-row">
+            <label for="mdl-file">Model File (.gguf / .onnx / .safetensors / .bin)</label>
+            <input id="mdl-file" type="file" />
+          </div>
+          <div class="form-row">
+            <label for="mdl-up-name">Model Name (defaults to filename)</label>
+            <input id="mdl-up-name" placeholder="Auto-filled from file" />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="mdl-up-version">Version</label>
+              <input id="mdl-up-version" value="v1.0.0" />
+            </div>
+            <div class="form-row">
+              <label for="mdl-up-format">Weight Format</label>
+              <select id="mdl-up-format">
+                <option value="gguf">GGUF</option>
+                <option value="safetensors">SafeTensors</option>
+                <option value="onnx">ONNX</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="mdl-up-desc">Description (optional)</label>
+            <input id="mdl-up-desc" placeholder="SHA-256 is computed automatically on upload" />
+          </div>
+        </div>
+
+        <div id="mdl-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="cancel-model-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="save-model-btn" type="submit" class="btn btn-primary">Register Model</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New Deployment Modal -->
+  <div id="deploy-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3>New Deployment</h3>
+        <button id="close-deploy-modal-btn" type="button" class="btn btn-ghost">✕</button>
       </div>
-      <div id="login-err" class="err-text"></div>
-      <div class="action-row">
-        <button id="login-submit-btn" class="btn btn-primary">Sign In</button>
-        <button id="login-cancel-btn" class="btn btn-ghost">Close</button>
+      <form id="deploy-form" class="login-form">
+        <div class="form-row">
+          <label for="dep-name">Service Name</label>
+          <input id="dep-name" placeholder="e.g. prod-qwen" />
+        </div>
+        <div class="form-row">
+          <label for="dep-model-select">Registered Model (optional)</label>
+          <select id="dep-model-select"><option value="">-- Custom Model ID --</option></select>
+        </div>
+        <div class="form-row">
+          <label for="dep-model">Model ID</label>
+          <input id="dep-model" placeholder="e.g. qwen2.5-7b-q4" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="dep-engine">Inference Engine</label>
+            <select id="dep-engine">
+              <option value="vllm">vLLM</option>
+              <option value="llama_cpp">llama.cpp</option>
+              <option value="ollama">Ollama</option>
+              <option value="lmstudio">LM Studio</option>
+              <option value="triton">Triton</option>
+              <option value="custom">Custom</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="dep-target">Target Node</label>
+            <input id="dep-target" value="auto" list="deploy-node-options" placeholder="auto or node_id" />
+            <datalist id="deploy-node-options"><option value="auto"></option></datalist>
+          </div>
+        </div>
+        <div id="dep-engine-hint" class="hint"></div>
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label for="dep-replicas">Replicas</label>
+            <input id="dep-replicas" type="number" min="1" max="32" value="1" />
+          </div>
+          <div class="form-row">
+            <label for="dep-strategy">Strategy</label>
+            <select id="dep-strategy">
+              <option value="spread">spread</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="dep-weight">Weight (1-100)</label>
+            <input id="dep-weight" type="number" min="1" max="100" value="100" />
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="dep-url">Source URL (optional, auto-filled from registry)</label>
+          <input id="dep-url" placeholder="https://hf-mirror.com/..." />
+        </div>
+        <div class="form-row">
+          <label for="dep-sha">SHA-256 (optional, auto-filled from registry)</label>
+          <input id="dep-sha" placeholder="64-char hex digest" />
+        </div>
+        <div id="dep-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="cancel-deploy-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="save-dep-btn" type="submit" class="btn btn-primary">Deploy Service</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Issue API Key Modal -->
+  <div id="key-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3>Issue API Key</h3>
+        <button id="close-key-modal-btn" type="button" class="btn btn-ghost">✕</button>
       </div>
+      <form id="key-form" class="login-form">
+        <div class="form-row">
+          <label for="key-name">Application Name</label>
+          <input id="key-name" placeholder="e.g. web-portal" />
+        </div>
+        <div class="form-row">
+          <label for="key-qps">QPS Limit (requests / second)</label>
+          <input id="key-qps" type="number" min="1" value="60" placeholder="60" />
+        </div>
+        <div id="key-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="cancel-key-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="create-key-btn" type="submit" class="btn btn-primary">Issue API Key</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add External Upstream Modal (Unified: Cloud API / Self-Hosted) -->
+  <div id="upstream-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3>Add External Upstream</h3>
+        <button id="close-up-modal-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="upstream-form" class="login-form">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="up-kind">Upstream Type</label>
+            <select id="up-kind">
+              <option value="cloud_api">Cloud API (3rd-Party)</option>
+              <option value="self_hosted">Self-Hosted (No Agent)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="up-name">Name</label>
+            <input id="up-name" placeholder="e.g. deepseek or lab-vllm" />
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="up-url">Base URL</label>
+          <input id="up-url" placeholder="https://api.deepseek.com or http://10.0.0.5:8000" />
+        </div>
+        <div class="form-row">
+          <label for="up-key">API Key (optional for self-hosted)</label>
+          <input id="up-key" type="password" placeholder="sk-..." />
+        </div>
+        <div class="form-row">
+          <label for="up-models">Models (comma-separated, optional for self-hosted auto-detect)</label>
+          <input id="up-models" placeholder="deepseek-chat, deepseek-reasoner" />
+        </div>
+        <div id="up-probe-msg" class="hint"></div>
+        <div id="up-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="test-up-btn" type="button" class="btn btn-secondary">Test Connectivity</button>
+          <button id="cancel-up-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="add-up-btn" type="submit" class="btn btn-primary">Save Upstream</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New Unified Service Modal -->
+  <div id="service-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card dialog-card-wide">
+      <div class="dialog-header">
+        <h3>Create Unified Service</h3>
+        <button id="close-svc-modal-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="service-form" class="login-form">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="svc-name">Unified Service Name (exposed as OpenAI model)</label>
+            <input id="svc-name" placeholder="e.g. chat-default" />
+          </div>
+          <div class="form-row">
+            <label for="svc-desc">Description (optional)</label>
+            <input id="svc-desc" placeholder="Primary local GPU, fallback to DeepSeek" />
+          </div>
+        </div>
+        <div class="svc-targets-head">
+          <span class="sub-section-title">Routing Targets (lower priority number runs first; same priority splits by weight)</span>
+          <button id="add-svc-target-btn" type="button" class="btn btn-secondary btn-xs">+ Add Target</button>
+        </div>
+        <div id="svc-targets-container" class="item-list"></div>
+        <div id="svc-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="cancel-svc-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="save-svc-btn" type="submit" class="btn btn-primary">Save Service</button>
+        </div>
+      </form>
     </div>
   </div>
 

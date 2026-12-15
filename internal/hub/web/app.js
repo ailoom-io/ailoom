@@ -1,18 +1,83 @@
 (() => {
   const $ = (id) => document.getElementById(id);
-  const views = ["overview", "nodes", "models", "serving", "playground", "logs", "ext"];
+  const views = ["overview", "nodes", "models", "deployments", "services", "upstreams", "keys", "playground", "logs", "ext"];
   const titles = {
     overview: "Overview",
-    nodes: "Edge Nodes & Actions",
-    models: "Models & Deployments",
-    serving: "Unified Serving, Auth & Upstreams",
+    nodes: "Compute Nodes & Actions",
+    models: "Model Registry",
+    deployments: "Service Deployments",
+    services: "Unified Services",
+    upstreams: "External Upstreams",
+    keys: "API Keys & Unified Gateway",
     playground: "Live Inference Playground",
     logs: "Hub & Agent Runtime Logs",
+  };
+
+  const formatEngines = {
+    gguf: ["llama_cpp", "ollama", "lmstudio"],
+    safetensors: ["vllm", "triton", "custom"],
+    onnx: ["triton", "custom"],
+    ollama: ["ollama"],
+    custom: ["vllm", "llama_cpp", "ollama", "lmstudio", "triton", "custom"],
   };
 
   let currentView = "overview";
   let currentAbort = null;
   let cachedNodes = [];
+  let cachedModels = [];
+  let cachedDeployments = [];
+  let cachedUpstreams = [];
+  let cachedEndpoints = [];
+  let activeLoginTab = "admin";
+  let activeModelTab = "url";
+
+  function setLoginTab(tab) {
+    activeLoginTab = tab === "key" ? "key" : "admin";
+    document.querySelectorAll(".login-tab").forEach((btn) => {
+      const active = btn.dataset.authTab === activeLoginTab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $("login-pane-admin").classList.toggle("hidden", activeLoginTab !== "admin");
+    $("login-pane-key").classList.toggle("hidden", activeLoginTab !== "key");
+    $("login-err").textContent = "";
+    const target = activeLoginTab === "key" ? $("login-key") : $("login-user");
+    if (target && !$("login-page").classList.contains("hidden")) {
+      target.focus();
+    }
+  }
+
+  function showLoginPage(auth) {
+    $("app-shell").classList.add("hidden");
+    $("login-page").classList.remove("hidden");
+    $("password-change-box").classList.add("hidden");
+    $("login-auth-box").classList.remove("hidden");
+    if (auth && auth.security_mode) {
+      $("login-security-badge").textContent = auth.security_mode.toUpperCase();
+    }
+    if (auth && auth.admin_login === false) {
+      setLoginTab("key");
+    } else {
+      setLoginTab(activeLoginTab);
+    }
+  }
+
+  function showPasswordChangePage(auth) {
+    $("app-shell").classList.add("hidden");
+    $("login-page").classList.remove("hidden");
+    $("login-auth-box").classList.add("hidden");
+    $("password-change-box").classList.remove("hidden");
+    $("pw-err").textContent = "";
+    if (auth && auth.security_mode) {
+      $("login-security-badge").textContent = auth.security_mode.toUpperCase();
+    }
+    $("pw-current").focus();
+  }
+
+  function showAppShell() {
+    $("login-page").classList.add("hidden");
+    $("app-shell").classList.remove("hidden");
+  }
 
   function getToken() {
     return sessionStorage.getItem("ailoom_token") || "";
@@ -61,27 +126,32 @@
         ? (auth.authenticated ? "Auth: Verified" : "Auth: Required")
         : "Auth: Open (Dev)";
       $("auth-badge").className = "badge " + (auth.authenticated ? "badge-green" : "badge-amber");
-      // 登录态：已验证（或无鉴权模式）时隐藏 Sign In，仅在有本地凭据时显示 Sign Out
-      $("login-open-btn").classList.toggle("hidden", auth.authenticated);
       $("logout-btn").classList.toggle("hidden", !getToken());
 
       if (auth.auth_enabled && !auth.authenticated) {
-        $("login-modal").classList.remove("hidden");
+        showLoginPage(auth);
         return;
       }
+      if (auth.must_change_password) {
+        showPasswordChangePage(auth);
+        return;
+      }
+      showAppShell();
       await refreshAll();
     } catch (err) {
+      showAppShell();
       $("action-output").textContent = "Failed to connect Hub: " + err.message;
     }
   }
 
   async function refreshAll() {
-    const [statusR, nodesR, modelsR, regMdlR, depR, keysR, upR, epsR, extR, metricsR, alertsR] = await Promise.all([
+    const [statusR, nodesR, modelsR, regMdlR, depR, svcR, keysR, upR, epsR, extR, metricsR, alertsR] = await Promise.all([
       apiFetch("/api/v1/status"),
       apiFetch("/api/v1/nodes"),
       apiFetch("/v1/models"),
       apiFetch("/api/v1/models"),
       apiFetch("/api/v1/deployments"),
+      apiFetch("/api/v1/services"),
       apiFetch("/api/v1/keys"),
       apiFetch("/api/v1/upstreams"),
       apiFetch("/api/v1/endpoints"),
@@ -90,7 +160,8 @@
       apiFetch("/api/v1/alerts"),
     ]);
     if (statusR.status === 401) {
-      $("login-modal").classList.remove("hidden");
+      setToken("");
+      showLoginPage();
       return;
     }
 
@@ -99,6 +170,7 @@
     const openAIModels = await modelsR.json();
     const regModels = await regMdlR.json();
     const deps = await depR.json();
+    const svcs = await svcR.json();
     const keys = await keysR.json();
     const ups = await upR.json();
     const eps = await epsR.json();
@@ -107,15 +179,18 @@
     const alerts = await alertsR.json();
 
     cachedNodes = nodesData.nodes || [];
+    cachedDeployments = deps.deployments || [];
+    cachedUpstreams = ups.upstreams || [];
+    cachedEndpoints = eps.endpoints || [];
     renderStatus(status);
     renderNodes(cachedNodes);
     renderLogSources(cachedNodes);
     renderModelSelect(openAIModels.data || []);
     renderRegisteredModels(regModels.models || []);
-    renderDeployments(deps.deployments || []);
+    renderDeployments(cachedDeployments);
+    renderServices(svcs.services || []);
     renderAPIKeys(keys.keys || []);
-    renderUpstreams(ups.upstreams || []);
-    renderEndpoints(eps.endpoints || []);
+    renderUnifiedUpstreams(cachedUpstreams, cachedEndpoints);
     renderExtensions(exts.extensions || []);
     renderMetrics(metrics);
     renderAlerts(alerts);
@@ -271,24 +346,68 @@
     });
   }
 
+  function formatBytes(n) {
+    if (!n || n <= 0) return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let val = n;
+    let i = 0;
+    while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+    return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
   function renderRegisteredModels(models) {
+    cachedModels = models || [];
     const box = $("models-list");
     box.innerHTML = "";
-    if (!models.length) {
-      box.innerHTML = '<div class="empty-state">No registered models yet.</div>';
+    // 同步更新部署弹框的已注册模型下拉选项
+    const sel = $("dep-model-select");
+    if (sel) {
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">-- Custom Model ID --</option>';
+      cachedModels.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.name;
+        opt.textContent = `${m.name} (${m.version} · ${m.format || "custom"})`;
+        sel.appendChild(opt);
+      });
+      sel.value = prev;
+    }
+    if (!cachedModels.length) {
+      box.innerHTML = '<div class="empty-state">No registered models yet. Click "+ Register Model" to upload or link a model.</div>';
       return;
     }
-    models.forEach((m) => {
+    cachedModels.forEach((m) => {
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
-      const title = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.className = "badge-row";
+      const title = document.createElement("strong");
       title.textContent = `${m.name} (${m.version})`;
+      titleRow.appendChild(title);
+      titleRow.appendChild(badge(m.format || "custom", "badge-blue"));
+      if (m.source_type) titleRow.appendChild(badge(m.source_type, "badge-neutral"));
+      if (m.size_bytes) titleRow.appendChild(badge(formatBytes(m.size_bytes), "badge-neutral"));
+
       const meta = document.createElement("div");
       meta.className = "item-meta";
-      meta.textContent = `id=${m.id} · framework=${m.framework}` + (m.source_url ? ` · ${m.source_url}` : "");
-      left.appendChild(title);
+      const parts = [
+        `id=${m.id}`,
+        m.sha256 ? `sha256=${m.sha256.slice(0, 12)}...` : "",
+        m.source_url ? m.source_url : "",
+        m.description ? m.description : "",
+      ].filter(Boolean);
+      meta.textContent = parts.join(" · ");
+      left.appendChild(titleRow);
       left.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.className = "action-row";
+      const depBtn = document.createElement("button");
+      depBtn.className = "btn btn-secondary";
+      depBtn.textContent = "Deploy";
+      depBtn.addEventListener("click", () => openDeployModal(m));
+      actions.appendChild(depBtn);
 
       const del = document.createElement("button");
       del.className = "btn btn-danger";
@@ -297,8 +416,10 @@
         await apiFetch(`/api/v1/models?id=${encodeURIComponent(m.id)}`, { method: "DELETE" });
         refreshAll();
       });
+      actions.appendChild(del);
+
       row.appendChild(left);
-      row.appendChild(del);
+      row.appendChild(actions);
       box.appendChild(row);
     });
   }
@@ -411,6 +532,52 @@
     });
   }
 
+  function renderServices(services) {
+    const box = $("services-list");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!services.length) {
+      box.innerHTML = '<div class="empty-state">No unified services yet. Click "+ New Service" to map one unified name across nodes, deployments, or upstreams.</div>';
+      return;
+    }
+    services.forEach((svc) => {
+      const row = document.createElement("div");
+      row.className = "item-row";
+      const left = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.className = "badge-row";
+      const title = document.createElement("strong");
+      title.textContent = svc.name;
+      titleRow.appendChild(title);
+      const h = svc.health || (svc.enabled ? "healthy" : "disabled");
+      const hCls = h === "healthy" ? "badge-green" : (h === "degraded" ? "badge-amber" : (h === "unavailable" ? "badge-red" : "badge-neutral"));
+      titleRow.appendChild(badge(h, hCls));
+      const avail = typeof svc.available_targets === "number" ? svc.available_targets : (svc.targets || []).length;
+      const total = typeof svc.total_targets === "number" ? svc.total_targets : (svc.targets || []).length;
+      titleRow.appendChild(badge(`${avail}/${total} targets ready`, "badge-blue"));
+
+      const meta = document.createElement("div");
+      meta.className = "item-meta";
+      const routes = (svc.targets || [])
+        .map((t) => `[P${t.priority}/W${t.weight}] ${t.type}:${t.target_id || "auto"}${t.target_model ? " → " + t.target_model : ""}`)
+        .join(" | ");
+      meta.textContent = (svc.description ? svc.description + " · " : "") + routes;
+      left.appendChild(titleRow);
+      left.appendChild(meta);
+
+      const del = document.createElement("button");
+      del.className = "btn btn-danger";
+      del.textContent = "Delete";
+      del.addEventListener("click", async () => {
+        await apiFetch(`/api/v1/services?id=${encodeURIComponent(svc.id)}`, { method: "DELETE" });
+        refreshAll();
+      });
+      row.appendChild(left);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  }
+
   function renderAPIKeys(keys) {
     const box = $("keys-list");
     box.innerHTML = "";
@@ -449,23 +616,30 @@
     });
   }
 
-  function renderUpstreams(ups) {
+  function renderUnifiedUpstreams(ups, eps) {
     const box = $("upstreams-list");
+    if (!box) return;
     box.innerHTML = "";
-    if (!ups.length) {
-      box.innerHTML = '<div class="empty-state">No third-party upstream providers configured.</div>';
+    const hasCloud = ups && ups.length > 0;
+    const hasSelf = eps && eps.length > 0;
+    if (!hasCloud && !hasSelf) {
+      box.innerHTML = '<div class="empty-state">No external upstreams configured. Click "+ Add Upstream" to add a Cloud API or Self-Hosted endpoint.</div>';
       return;
     }
-    ups.forEach((u) => {
+    (ups || []).forEach((u) => {
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
-      const title = document.createElement("div");
-      title.textContent = `${u.name} (${u.base_url})`;
+      const titleRow = document.createElement("div");
+      titleRow.className = "badge-row";
+      const title = document.createElement("strong");
+      title.textContent = u.name;
+      titleRow.appendChild(title);
+      titleRow.appendChild(badge("Cloud API", "badge-blue"));
       const meta = document.createElement("div");
       meta.className = "item-meta";
-      meta.textContent = `models: ${(u.models || []).join(", ")}`;
-      left.appendChild(title);
+      meta.textContent = `${u.base_url} · models: ${(u.models || []).join(", ") || "(none)"}`;
+      left.appendChild(titleRow);
       left.appendChild(meta);
 
       const del = document.createElement("button");
@@ -473,6 +647,46 @@
       del.textContent = "Delete";
       del.addEventListener("click", async () => {
         await apiFetch(`/api/v1/upstreams?name=${encodeURIComponent(u.name)}`, { method: "DELETE" });
+        refreshAll();
+      });
+      row.appendChild(left);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+
+    (eps || []).forEach((ep) => {
+      const row = document.createElement("div");
+      row.className = "item-row";
+      const left = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.className = "badge-row";
+      const title = document.createElement("strong");
+      title.textContent = ep.name;
+      titleRow.appendChild(title);
+      titleRow.appendChild(badge("Self-Hosted", "badge-neutral"));
+      const statusCls = ep.status === "online" ? "badge-green" : (ep.status === "offline" ? "badge-red" : "badge-amber");
+      titleRow.appendChild(badge(ep.status || "unknown", statusCls));
+      if (typeof ep.last_latency_ms === "number" && ep.last_latency_ms > 0) {
+        titleRow.appendChild(badge(ep.last_latency_ms + "ms", "badge-neutral"));
+      }
+      const meta = document.createElement("div");
+      meta.className = "item-meta";
+      meta.textContent = `${ep.base_url} · models: ${(ep.models || []).join(", ") || "(any)"}` +
+        (ep.last_check_at ? ` · checked ${ep.last_check_at}` : "");
+      left.appendChild(titleRow);
+      left.appendChild(meta);
+      if (ep.last_error) {
+        const err = document.createElement("div");
+        err.className = "item-meta";
+        err.textContent = "error: " + ep.last_error;
+        left.appendChild(err);
+      }
+
+      const del = document.createElement("button");
+      del.className = "btn btn-danger";
+      del.textContent = "Delete";
+      del.addEventListener("click", async () => {
+        await apiFetch(`/api/v1/endpoints?id=${encodeURIComponent(ep.id)}`, { method: "DELETE" });
         refreshAll();
       });
       row.appendChild(left);
@@ -490,15 +704,17 @@
     return el;
   }
 
+  function badge(text, cls) {
+    const b = document.createElement("span");
+    b.className = "badge " + (cls || "badge-neutral");
+    b.textContent = text;
+    return b;
+  }
+
   function badgeRow(items) {
     const row = document.createElement("div");
     row.className = "badge-row";
-    items.forEach(([text, cls]) => {
-      const b = document.createElement("span");
-      b.className = "badge " + cls;
-      b.textContent = text;
-      row.appendChild(b);
-    });
+    items.forEach(([text, cls]) => row.appendChild(badge(text, cls)));
     return row;
   }
 
@@ -561,14 +777,14 @@
     legend.innerHTML = "";
     const nodes = series.nodes || [];
     const timestamps = series.timestamps || [];
-    if (!nodes.length || timestamps.length < 2) {
+    if (!nodes.length || timestamps.length < 1) {
       const text = svgNode("text", { x: 320, y: 84, "text-anchor": "middle", fill: "#8b9bb4", "font-size": 12 });
       text.textContent = "No GPU samples yet (nodes offline or sampling just started)";
       svg.appendChild(text);
       return;
     }
     const W = 640, H = 160, padL = 32, padR = 10, padT = 12, padB = 20;
-    const xAt = (i) => padL + (W - padL - padR) * (timestamps.length <= 1 ? 0 : i / (timestamps.length - 1));
+    const xAt = (i) => padL + (W - padL - padR) * (timestamps.length <= 1 ? 0.5 : i / (timestamps.length - 1));
     const yAt = (v) => padT + (H - padT - padB) * (1 - Math.max(0, Math.min(100, v)) / 100);
     [0, 50, 100].forEach((v) => {
       svg.appendChild(svgNode("line", { x1: padL, y1: yAt(v), x2: W - padR, y2: yAt(v), stroke: "#243047", "stroke-width": 1 }));
@@ -581,16 +797,23 @@
       const values = node.gpu_util || [];
       let d = "";
       let open = false;
+      let validPts = 0;
+      let lastX = 0, lastY = 0;
       values.forEach((v, i) => {
         if (v < 0) {
           open = false;
           return;
         }
-        d += (open ? "L" : "M") + xAt(i).toFixed(1) + " " + yAt(v).toFixed(1) + " ";
+        lastX = xAt(i);
+        lastY = yAt(v);
+        validPts++;
+        d += (open ? "L" : "M") + lastX.toFixed(1) + " " + lastY.toFixed(1) + " ";
         open = true;
       });
-      if (d) {
+      if (validPts >= 2 && d) {
         svg.appendChild(svgNode("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" }));
+      } else if (validPts === 1) {
+        svg.appendChild(svgNode("circle", { cx: lastX.toFixed(1), cy: lastY.toFixed(1), r: 4, fill: color }));
       }
       const item = document.createElement("span");
       const dot = document.createElement("span");
@@ -618,25 +841,37 @@
     }
     alerts.slice(0, 40).forEach((a) => {
       const row = document.createElement("div");
-      row.className = "item-row";
-      const left = document.createElement("div");
-      const title = document.createElement("div");
-      title.textContent = `${a.category} · ${a.target}`;
-      const statusCls = a.status === "firing" ? "badge-red" : (a.status === "acked" ? "badge-amber" : "badge-neutral");
-      const badges = [[a.status, statusCls], [a.severity, a.severity === "critical" ? "badge-red" : "badge-amber"]];
-      if (a.count > 1) badges.push(["x" + a.count, "badge-neutral"]);
-      const meta = document.createElement("div");
-      meta.className = "item-meta";
-      meta.textContent = `${a.message} · last seen ${a.last_seen_at}`;
-      left.appendChild(title);
-      left.appendChild(badgeRow(badges));
-      left.appendChild(meta);
+      row.className = "alert-row";
 
-      const actions = document.createElement("div");
-      actions.className = "action-row";
+      const main = document.createElement("div");
+      main.className = "alert-main";
+      const statusCls = a.status === "firing" ? "badge-red" : (a.status === "acked" ? "badge-amber" : "badge-neutral");
+      main.appendChild(badge(a.status, statusCls));
+      main.appendChild(badge(a.severity, a.severity === "critical" ? "badge-red" : "badge-amber"));
+      const title = document.createElement("span");
+      title.className = "alert-title";
+      title.textContent = `${a.category} · ${a.target}`;
+      main.appendChild(title);
+      const msg = document.createElement("span");
+      msg.className = "alert-msg";
+      msg.textContent = a.message || "";
+      msg.title = a.message || "";
+      main.appendChild(msg);
+
+      const right = document.createElement("div");
+      right.className = "alert-right";
+      if (a.count > 1) {
+        right.appendChild(badge("x" + a.count, "badge-neutral"));
+      }
+      if (a.last_seen_at) {
+        const ts = document.createElement("span");
+        ts.className = "alert-time";
+        ts.textContent = a.last_seen_at.replace("T", " ");
+        right.appendChild(ts);
+      }
       if (a.status === "firing") {
         const ack = document.createElement("button");
-        ack.className = "btn btn-secondary";
+        ack.className = "btn btn-secondary btn-xs";
         ack.textContent = "Ack";
         ack.addEventListener("click", async () => {
           await apiFetch("/api/v1/alerts/ack", {
@@ -646,10 +881,10 @@
           });
           refreshAll();
         });
-        actions.appendChild(ack);
+        right.appendChild(ack);
       }
-      row.appendChild(left);
-      row.appendChild(actions);
+      row.appendChild(main);
+      row.appendChild(right);
       box.appendChild(row);
     });
   }
@@ -773,6 +1008,77 @@
     $("send-btn").disabled = true;
     $("stop-btn").disabled = false;
     $("infer-output").textContent = "";
+    $("infer-think").textContent = "";
+    $("infer-think-box").classList.add("hidden");
+    $("infer-raw").textContent = "";
+    $("infer-meta").textContent = "";
+
+    const appendThink = (txt) => {
+      if (!txt) return;
+      $("infer-think-box").classList.remove("hidden");
+      $("infer-think").textContent += txt;
+      $("infer-think").scrollTop = $("infer-think").scrollHeight;
+    };
+    const appendAnswer = (txt) => {
+      if (!txt) return;
+      $("infer-output").textContent += txt;
+      $("infer-output").scrollTop = $("infer-output").scrollHeight;
+    };
+
+    // 状态机：兼容把思考过程包在 <think>...</think> 里的本地模型（LM Studio / Ollama / Qwen / DeepSeek）
+    let inThinkTag = false;
+    let tagBuf = "";
+    const routeContentText = (chunk) => {
+      tagBuf += chunk;
+      while (tagBuf.length > 0) {
+        if (!inThinkTag) {
+          const openIdx = tagBuf.indexOf("<think>");
+          if (openIdx >= 0) {
+            appendAnswer(tagBuf.slice(0, openIdx));
+            tagBuf = tagBuf.slice(openIdx + 7);
+            inThinkTag = true;
+            continue;
+          }
+          // 保留末尾可能是不完整的 "<think" 片段等待下一个 chunk
+          const safeLen = Math.max(0, tagBuf.length - 6);
+          if (safeLen > 0) {
+            appendAnswer(tagBuf.slice(0, safeLen));
+            tagBuf = tagBuf.slice(safeLen);
+          }
+          break;
+        } else {
+          const closeIdx = tagBuf.indexOf("</think>");
+          if (closeIdx >= 0) {
+            appendThink(tagBuf.slice(0, closeIdx));
+            tagBuf = tagBuf.slice(closeIdx + 8);
+            inThinkTag = false;
+            continue;
+          }
+          const safeLen = Math.max(0, tagBuf.length - 7);
+          if (safeLen > 0) {
+            appendThink(tagBuf.slice(0, safeLen));
+            tagBuf = tagBuf.slice(safeLen);
+          }
+          break;
+        }
+      }
+    };
+    const flushTagBuf = () => {
+      if (!tagBuf) return;
+      if (inThinkTag) appendThink(tagBuf);
+      else appendAnswer(tagBuf);
+      tagBuf = "";
+    };
+
+    const handleParsedChunk = (obj) => {
+      const choice = obj && obj.choices && obj.choices[0];
+      if (!choice) return;
+      const delta = choice.delta || choice.message || {};
+      const reasoning = delta.reasoning_content || delta.reasoning || "";
+      if (reasoning) appendThink(reasoning);
+      if (delta.content) routeContentText(delta.content);
+    };
+
     try {
       const res = await apiFetch("/v1/chat/completions", {
         method: "POST",
@@ -780,20 +1086,70 @@
         signal: currentAbort.signal,
         body: JSON.stringify({ model, stream: true, messages: [{ role: "user", content: prompt }] }),
       });
+      const routeParts = [
+        res.headers.get("X-AILoom-Service") ? "service=" + res.headers.get("X-AILoom-Service") : "",
+        res.headers.get("X-AILoom-Node-ID") ? "node=" + res.headers.get("X-AILoom-Node-ID") : "",
+        res.headers.get("X-AILoom-Instance-ID") ? "instance=" + res.headers.get("X-AILoom-Instance-ID") : "",
+        res.headers.get("X-AILoom-Upstream") ? "upstream=" + res.headers.get("X-AILoom-Upstream") : "",
+        res.headers.get("X-AILoom-Endpoint-ID") ? "endpoint=" + res.headers.get("X-AILoom-Endpoint-ID") : "",
+      ].filter(Boolean);
+      if (routeParts.length) $("infer-meta").textContent = "routed: " + routeParts.join(" · ");
+
       if (!res.ok) {
         $("infer-output").textContent = `HTTP ${res.status}: ` + (await res.text());
         return;
       }
+
+      const ct = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (ct.includes("application/json") && !ct.includes("event-stream")) {
+        const rawText = await res.text();
+        $("infer-raw").textContent = rawText;
+        try {
+          handleParsedChunk(JSON.parse(rawText));
+          flushTagBuf();
+        } catch (_) {
+          appendAnswer(rawText);
+        }
+        return;
+      }
+
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
+      let sseBuf = "";
+      let parsedAny = false;
+
+      const processLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith("data:")) return;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr || dataStr === "[DONE]") return;
+        try {
+          handleParsedChunk(JSON.parse(dataStr));
+          parsedAny = true;
+        } catch (_) {}
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        $("infer-output").textContent += decoder.decode(value, { stream: true });
-        $("infer-output").scrollTop = $("infer-output").scrollHeight;
+        const text = decoder.decode(value, { stream: true });
+        $("infer-raw").textContent += text;
+        if (!$("infer-raw").classList.contains("hidden")) {
+          $("infer-raw").scrollTop = $("infer-raw").scrollHeight;
+        }
+        sseBuf += text;
+        const lines = sseBuf.split(/\r?\n/);
+        sseBuf = lines.pop() || "";
+        lines.forEach(processLine);
+      }
+      if (sseBuf.trim()) processLine(sseBuf);
+      flushTagBuf();
+      if (!parsedAny && !$("infer-output").textContent && !$("infer-think").textContent) {
+        appendAnswer($("infer-raw").textContent);
       }
     } catch (err) {
-      $("infer-output").textContent += err.name === "AbortError" ? "\n[cancelled]" : "\n[error] " + err.message;
+      flushTagBuf();
+      appendAnswer(err.name === "AbortError" ? "\n[cancelled]" : "\n[error] " + err.message);
     } finally {
       currentAbort = null;
       $("send-btn").disabled = false;
@@ -806,80 +1162,557 @@
   $("clear-action-btn").addEventListener("click", () => { $("action-output").textContent = ""; });
   $("send-btn").addEventListener("click", sendInference);
   $("stop-btn").addEventListener("click", () => { if (currentAbort) currentAbort.abort(); });
+  $("infer-raw-toggle").addEventListener("change", () => {
+    $("infer-raw").classList.toggle("hidden", !$("infer-raw-toggle").checked);
+  });
   $("fetch-logs-btn").addEventListener("click", fetchLogs);
   $("log-source-select").addEventListener("change", fetchLogs);
 
-  $("login-open-btn").addEventListener("click", () => $("login-modal").classList.remove("hidden"));
-  $("login-cancel-btn").addEventListener("click", () => $("login-modal").classList.add("hidden"));
-  $("logout-btn").addEventListener("click", async () => {
+  document.querySelectorAll(".login-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setLoginTab(btn.dataset.authTab));
+  });
+
+  async function performLogout() {
     try { await apiFetch("/api/v1/auth/logout", { method: "POST" }); } catch (_) {}
     setToken("");
+    cachedNodes = [];
+    $("pw-current").value = "";
+    $("pw-new").value = "";
+    $("pw-confirm").value = "";
     checkAuthAndRefresh();
+  }
+
+  $("logout-btn").addEventListener("click", performLogout);
+  $("pw-logout-btn").addEventListener("click", performLogout);
+
+  $("pw-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("pw-err").textContent = "";
+    const current_password = $("pw-current").value;
+    const new_password = $("pw-new").value;
+    const confirm = $("pw-confirm").value;
+    if (!current_password || !new_password) {
+      $("pw-err").textContent = "Please fill in all fields";
+      return;
+    }
+    if (new_password.length < 8) {
+      $("pw-err").textContent = "New password must be at least 8 characters";
+      return;
+    }
+    if (new_password !== confirm) {
+      $("pw-err").textContent = "New passwords do not match";
+      return;
+    }
+    const btn = $("pw-submit-btn");
+    btn.disabled = true;
+    btn.textContent = "Updating...";
+    try {
+      const res = await apiFetch("/api/v1/auth/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_password, new_password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("pw-err").textContent = data.error || "Failed to update password";
+        return;
+      }
+      $("pw-current").value = "";
+      $("pw-new").value = "";
+      $("pw-confirm").value = "";
+      await checkAuthAndRefresh();
+    } catch (err) {
+      $("pw-err").textContent = "Network error: " + err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Update Password";
+    }
   });
-  $("login-submit-btn").addEventListener("click", async () => {
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
     $("login-err").textContent = "";
-    const payload = {
-      username: $("login-user").value.trim(),
-      password: $("login-pass").value,
-      api_key: $("login-key").value.trim(),
-    };
-    const res = await fetch("/api/v1/auth/login", {
+    const payload = activeLoginTab === "key"
+      ? { api_key: $("login-key").value.trim() }
+      : { username: $("login-user").value.trim(), password: $("login-pass").value };
+
+    if (activeLoginTab === "key" && !payload.api_key) {
+      $("login-err").textContent = "Please enter an API Key";
+      return;
+    }
+    if (activeLoginTab === "admin" && (!payload.username || !payload.password)) {
+      $("login-err").textContent = "Please enter username and password";
+      return;
+    }
+
+    const submitBtn = $("login-submit-btn");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Signing In...";
+    try {
+      const res = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("login-err").textContent = data.error || "Login failed";
+        return;
+      }
+      setToken(data.token);
+      $("login-pass").value = "";
+      $("login-key").value = "";
+      await checkAuthAndRefresh();
+    } catch (err) {
+      $("login-err").textContent = "Network error: " + err.message;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Sign In";
+    }
+  });
+
+  function setModelTab(tab) {
+    activeModelTab = tab === "upload" ? "upload" : "url";
+    document.querySelectorAll("[data-model-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.modelTab === activeModelTab);
+    });
+    $("mdl-pane-url").classList.toggle("hidden", activeModelTab !== "url");
+    $("mdl-pane-upload").classList.toggle("hidden", activeModelTab !== "upload");
+    $("save-model-btn").textContent = activeModelTab === "upload" ? "Upload Model" : "Register Model";
+    $("mdl-modal-err").textContent = "";
+  }
+
+  function openModelModal() {
+    $("mdl-modal-err").textContent = "";
+    setModelTab("url");
+    $("model-modal").classList.remove("hidden");
+  }
+
+  function closeModelModal() {
+    $("model-modal").classList.add("hidden");
+  }
+
+  function applyModelCompatibility(modelObj) {
+    const engineSelect = $("dep-engine");
+    const hint = $("dep-engine-hint");
+    const fmt = modelObj && modelObj.format ? modelObj.format : "";
+    const allowed = fmt && formatEngines[fmt] ? formatEngines[fmt] : formatEngines.custom;
+    Array.from(engineSelect.options).forEach((opt) => {
+      opt.disabled = !allowed.includes(opt.value);
+    });
+    if (!allowed.includes(engineSelect.value)) {
+      engineSelect.value = allowed[0];
+    }
+    hint.textContent = fmt
+      ? `Format "${fmt}" compatible engines: ${allowed.join(", ")}`
+      : "";
+  }
+
+  function openDeployModal(prefillModel) {
+    $("dep-modal-err").textContent = "";
+    // 刷新目标节点建议列表
+    const dl = $("deploy-node-options");
+    if (dl) {
+      dl.innerHTML = '<option value="auto"></option>';
+      cachedNodes.forEach((n) => {
+        if ((n.capabilities || []).includes("deploy")) {
+          const opt = document.createElement("option");
+          opt.value = n.node_id;
+          dl.appendChild(opt);
+        }
+      });
+    }
+    if (prefillModel) {
+      $("dep-model-select").value = prefillModel.name;
+      $("dep-model").value = prefillModel.name;
+      $("dep-name").value = `svc-${prefillModel.name.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 24)}`;
+      $("dep-url").value = prefillModel.source_url || "";
+      $("dep-sha").value = prefillModel.sha256 || "";
+      applyModelCompatibility(prefillModel);
+    } else {
+      $("dep-model-select").value = "";
+      $("dep-model").value = "";
+      $("dep-name").value = "";
+      $("dep-url").value = "";
+      $("dep-sha").value = "";
+      applyModelCompatibility(null);
+    }
+    $("deploy-modal").classList.remove("hidden");
+  }
+
+  function closeDeployModal() {
+    $("deploy-modal").classList.add("hidden");
+  }
+
+  document.querySelectorAll("[data-model-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setModelTab(btn.dataset.modelTab));
+  });
+  $("open-model-modal-btn").addEventListener("click", openModelModal);
+  $("close-model-modal-btn").addEventListener("click", closeModelModal);
+  $("cancel-model-modal-btn").addEventListener("click", closeModelModal);
+  $("open-deploy-modal-btn").addEventListener("click", () => openDeployModal(null));
+  $("close-deploy-modal-btn").addEventListener("click", closeDeployModal);
+  $("cancel-deploy-modal-btn").addEventListener("click", closeDeployModal);
+
+  async function resolveModelURL() {
+    const raw = $("mdl-url").value.trim();
+    const hint = $("mdl-parse-hint");
+    if (!raw) {
+      hint.textContent = "";
+      return;
+    }
+    hint.textContent = "Parsing URL...";
+    try {
+      const res = await apiFetch("/api/v1/models/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: raw }),
+      });
+      if (!res.ok) {
+        hint.textContent = "";
+        return;
+      }
+      const meta = await res.json();
+      if (meta.name) $("mdl-name").value = meta.name;
+      if (meta.version) $("mdl-version").value = meta.version;
+      if (meta.format) $("mdl-format").value = meta.format;
+      if (meta.sha256) $("mdl-sha").value = meta.sha256;
+      const parts = [
+        meta.source_type ? `source: ${meta.source_type}` : "",
+        meta.format ? `format: ${meta.format}` : "",
+        meta.size_bytes ? formatBytes(meta.size_bytes) : "",
+        meta.sha256 ? "SHA-256 detected" : "",
+      ].filter(Boolean);
+      hint.textContent = parts.length ? "Parsed: " + parts.join(" · ") : "";
+    } catch (_) {
+      hint.textContent = "";
+    }
+  }
+
+  $("parse-mdl-url-btn").addEventListener("click", resolveModelURL);
+  $("mdl-url").addEventListener("paste", () => setTimeout(resolveModelURL, 0));
+  $("mdl-url").addEventListener("change", resolveModelURL);
+
+  $("mdl-file").addEventListener("change", () => {
+    const f = $("mdl-file").files[0];
+    if (!f) return;
+    if (!$("mdl-up-name").value.trim()) {
+      $("mdl-up-name").value = f.name.replace(/\.[^.]+$/, "");
+    }
+    const lower = f.name.toLowerCase();
+    if (lower.endsWith(".gguf")) $("mdl-up-format").value = "gguf";
+    else if (lower.endsWith(".safetensors")) $("mdl-up-format").value = "safetensors";
+    else if (lower.endsWith(".onnx")) $("mdl-up-format").value = "onnx";
+  });
+
+  $("dep-model-select").addEventListener("change", () => {
+    const val = $("dep-model-select").value;
+    const found = cachedModels.find((m) => m.name === val) || null;
+    if (found) {
+      $("dep-model").value = found.name;
+      $("dep-url").value = found.source_url || "";
+      $("dep-sha").value = found.sha256 || "";
+    }
+    applyModelCompatibility(found);
+  });
+
+  $("model-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("mdl-modal-err").textContent = "";
+    const btn = $("save-model-btn");
+    btn.disabled = true;
+    try {
+      let res;
+      if (activeModelTab === "upload") {
+        const file = $("mdl-file").files[0];
+        if (!file) {
+          $("mdl-modal-err").textContent = "Please choose a model file to upload";
+          return;
+        }
+        btn.textContent = "Uploading...";
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("name", $("mdl-up-name").value.trim());
+        fd.append("version", $("mdl-up-version").value.trim() || "v1.0.0");
+        fd.append("format", $("mdl-up-format").value);
+        fd.append("description", $("mdl-up-desc").value.trim());
+        res = await apiFetch("/api/v1/models/upload", { method: "POST", body: fd });
+      } else {
+        const name = $("mdl-name").value.trim();
+        if (!name) {
+          $("mdl-modal-err").textContent = "Model name is required";
+          return;
+        }
+        res = await apiFetch("/api/v1/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            version: $("mdl-version").value.trim() || "v1.0.0",
+            format: $("mdl-format").value,
+            source_url: $("mdl-url").value.trim(),
+            sha256: $("mdl-sha").value.trim(),
+            description: $("mdl-desc").value.trim(),
+          }),
+        });
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        $("mdl-modal-err").textContent = data.error || "Failed to register model";
+        return;
+      }
+      $("mdl-name").value = "";
+      $("mdl-url").value = "";
+      $("mdl-sha").value = "";
+      $("mdl-desc").value = "";
+      $("mdl-file").value = "";
+      $("mdl-up-name").value = "";
+      $("mdl-up-desc").value = "";
+      closeModelModal();
+      await refreshAll();
+    } catch (err) {
+      $("mdl-modal-err").textContent = "Error: " + err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = activeModelTab === "upload" ? "Upload Model" : "Register Model";
+    }
+  });
+
+  $("deploy-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("dep-modal-err").textContent = "";
+    const name = $("dep-name").value.trim();
+    const model_id = $("dep-model").value.trim();
+    if (!name || !model_id) {
+      $("dep-modal-err").textContent = "Service name and Model ID are required";
+      return;
+    }
+    const btn = $("save-dep-btn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/deployments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          model_id,
+          engine: $("dep-engine").value,
+          target_node: $("dep-target").value.trim() || "auto",
+          replicas: parseInt($("dep-replicas").value, 10) || 1,
+          strategy: $("dep-strategy").value || "spread",
+          weight: parseInt($("dep-weight").value, 10) || 100,
+          source_url: $("dep-url").value.trim(),
+          sha256: $("dep-sha").value.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("dep-modal-err").textContent = data.error || "Failed to create deployment";
+        return;
+      }
+      closeDeployModal();
+      switchView("deployments");
+      await refreshAll();
+    } catch (err) {
+      $("dep-modal-err").textContent = "Error: " + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  function populateTargetOptions(row, typeVal, selectedID) {
+    const idSel = row.querySelector(".svc-t-id");
+    const modelInput = row.querySelector(".svc-t-model");
+    idSel.innerHTML = "";
+    const items = [];
+    if (typeVal === "deployment") {
+      cachedDeployments.forEach((d) => {
+        if (d.status !== "stopped") {
+          items.push({
+            value: d.name,
+            realType: "deployment",
+            label: `[Deploy] ${d.name} (${d.model_id})`,
+            defaultModel: d.model_id,
+          });
+        }
+      });
+      // 同时列出在线计算节点自带的现成实例（如本机 LM Studio / Ollama），无需重复部署即可纳入统一服务
+      cachedNodes.forEach((n) => {
+        (n.models || []).forEach((inst) => {
+          const list = (inst.models && inst.models.length) ? inst.models : (inst.model_id ? [inst.model_id] : []);
+          list.forEach((mdl) => {
+            items.push({
+              value: n.node_id,
+              realType: "node",
+              label: `[Node] ${n.node_id} · ${mdl}${inst.engine ? " (" + inst.engine + ")" : ""}`,
+              defaultModel: mdl,
+            });
+          });
+        });
+      });
+    } else {
+      cachedUpstreams.forEach((u) => {
+        items.push({
+          value: u.name,
+          realType: "upstream",
+          label: `[Cloud] ${u.name}`,
+          defaultModel: (u.models && u.models[0]) || "",
+        });
+      });
+      cachedEndpoints.forEach((ep) => {
+        items.push({
+          value: ep.id,
+          realType: "upstream",
+          label: `[Self-Hosted] ${ep.name}`,
+          defaultModel: (ep.models && ep.models[0]) || "",
+        });
+      });
+    }
+    if (!items.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = typeVal === "deployment" ? "(No deployments or node models)" : "(No upstreams configured)";
+      idSel.appendChild(opt);
+      return;
+    }
+    items.forEach((it) => {
+      const opt = document.createElement("option");
+      opt.value = it.value;
+      opt.textContent = it.label;
+      opt.dataset.realType = it.realType;
+      opt.dataset.defaultModel = it.defaultModel || "";
+      idSel.appendChild(opt);
+    });
+    if (selectedID) idSel.value = selectedID;
+    const chosen = idSel.selectedOptions[0];
+    if (chosen && !modelInput.value.trim() && chosen.dataset.defaultModel) {
+      modelInput.value = chosen.dataset.defaultModel;
+    }
+  }
+
+  function appendServiceTargetRow(init = {}) {
+    const container = $("svc-targets-container");
+    const row = document.createElement("div");
+    row.className = "svc-target-row";
+    row.innerHTML = `
+      <select class="svc-t-type">
+        <option value="deployment">Deployment / Node</option>
+        <option value="upstream">Upstream</option>
+      </select>
+      <select class="svc-t-id"></select>
+      <input class="svc-t-model" placeholder="Target model rewrite" />
+      <input class="svc-t-prio" type="number" min="1" value="1" title="Priority (1=highest)" />
+      <input class="svc-t-weight" type="number" min="1" max="100" value="100" title="Weight (1-100)" />
+      <button type="button" class="btn btn-ghost btn-xs svc-t-rm">✕</button>
+    `;
+    const typeSel = row.querySelector(".svc-t-type");
+    const idSel = row.querySelector(".svc-t-id");
+    const modelInput = row.querySelector(".svc-t-model");
+    if (init.type === "upstream" || init.type === "deployment") typeSel.value = init.type;
+    if (init.target_model) modelInput.value = init.target_model;
+    if (init.priority) row.querySelector(".svc-t-prio").value = String(init.priority);
+    if (init.weight) row.querySelector(".svc-t-weight").value = String(init.weight);
+
+    populateTargetOptions(row, typeSel.value, init.target_id || "");
+    typeSel.addEventListener("change", () => {
+      modelInput.value = "";
+      populateTargetOptions(row, typeSel.value, "");
+    });
+    idSel.addEventListener("change", () => {
+      const chosen = idSel.selectedOptions[0];
+      if (chosen && chosen.dataset.defaultModel) {
+        modelInput.value = chosen.dataset.defaultModel;
+      }
+    });
+    row.querySelector(".svc-t-rm").addEventListener("click", () => {
+      if (container.children.length > 1) row.remove();
+    });
+    container.appendChild(row);
+  }
+
+  function openSvcModal() {
+    $("svc-modal-err").textContent = "";
+    $("svc-name").value = "";
+    $("svc-desc").value = "";
+    $("svc-targets-container").innerHTML = "";
+    const hasLocal = cachedDeployments.some((d) => d.status !== "stopped") ||
+      cachedNodes.some((n) => (n.models || []).length > 0);
+    appendServiceTargetRow({ type: hasLocal ? "deployment" : "upstream", priority: 1, weight: 100 });
+    $("service-modal").classList.remove("hidden");
+    $("svc-name").focus();
+  }
+  function closeSvcModal() { $("service-modal").classList.add("hidden"); }
+
+  $("open-svc-modal-btn").addEventListener("click", openSvcModal);
+  $("close-svc-modal-btn").addEventListener("click", closeSvcModal);
+  $("cancel-svc-modal-btn").addEventListener("click", closeSvcModal);
+  $("add-svc-target-btn").addEventListener("click", () => appendServiceTargetRow({ type: "upstream", priority: 2, weight: 100 }));
+
+  $("service-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("svc-modal-err").textContent = "";
+    const name = $("svc-name").value.trim();
+    if (!name) {
+      $("svc-modal-err").textContent = "Service name is required";
+      return;
+    }
+    const targets = Array.from($("svc-targets-container").querySelectorAll(".svc-target-row")).map((row) => {
+      const idSel = row.querySelector(".svc-t-id");
+      const chosen = idSel.selectedOptions[0];
+      const realType = (chosen && chosen.dataset.realType) || row.querySelector(".svc-t-type").value;
+      return {
+        type: realType,
+        target_id: idSel.value.trim(),
+        target_model: row.querySelector(".svc-t-model").value.trim(),
+        priority: parseInt(row.querySelector(".svc-t-prio").value, 10) || 1,
+        weight: parseInt(row.querySelector(".svc-t-weight").value, 10) || 100,
+      };
+    });
+    const res = await apiFetch("/api/v1/services", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        name,
+        description: $("svc-desc").value.trim(),
+        enabled: true,
+        targets,
+      }),
     });
     const data = await res.json();
     if (!res.ok) {
-      $("login-err").textContent = data.error || "Login failed";
+      $("svc-modal-err").textContent = data.error || "Failed to save service";
       return;
     }
-    setToken(data.token);
-    $("login-modal").classList.add("hidden");
-    $("login-pass").value = "";
-    $("login-key").value = "";
-    checkAuthAndRefresh();
-  });
-
-  $("add-model-btn").addEventListener("click", async () => {
-    const name = $("mdl-name").value.trim();
-    if (!name) return;
-    await apiFetch("/api/v1/models", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name,
-        version: $("mdl-version").value.trim() || "v1.0.0",
-        framework: $("mdl-framework").value,
-        source_url: $("mdl-url").value.trim(),
-      }),
-    });
-    $("mdl-name").value = "";
+    closeSvcModal();
     refreshAll();
   });
 
-  $("add-dep-btn").addEventListener("click", async () => {
-    const name = $("dep-name").value.trim();
-    const model_id = $("dep-model").value.trim();
-    if (!name || !model_id) return;
-    await apiFetch("/api/v1/deployments", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name,
-        model_id,
-        engine: $("dep-engine").value.trim() || "vllm",
-        target_node: $("dep-target").value.trim() || "auto",
-        replicas: parseInt($("dep-replicas").value, 10) || 1,
-        strategy: $("dep-strategy").value || "spread",
-        weight: parseInt($("dep-weight").value, 10) || 100,
-        sha256: $("dep-sha").value.trim(),
-      }),
-    });
-    $("dep-name").value = "";
-    refreshAll();
-  });
+  function openKeyModal() {
+    $("key-modal-err").textContent = "";
+    $("key-modal").classList.remove("hidden");
+    $("key-name").focus();
+  }
+  function closeKeyModal() { $("key-modal").classList.add("hidden"); }
 
-  $("create-key-btn").addEventListener("click", async () => {
+  function openUpModal() {
+    $("up-modal-err").textContent = "";
+    $("up-probe-msg").textContent = "";
+    $("upstream-modal").classList.remove("hidden");
+    $("up-name").focus();
+  }
+  function closeUpModal() { $("upstream-modal").classList.add("hidden"); }
+
+  $("open-key-modal-btn").addEventListener("click", openKeyModal);
+  $("close-key-modal-btn").addEventListener("click", closeKeyModal);
+  $("cancel-key-modal-btn").addEventListener("click", closeKeyModal);
+
+  $("open-up-modal-btn").addEventListener("click", openUpModal);
+  $("close-up-modal-btn").addEventListener("click", closeUpModal);
+  $("cancel-up-modal-btn").addEventListener("click", closeUpModal);
+
+  $("key-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("key-modal-err").textContent = "";
     const name = $("key-name").value.trim() || "app-client";
     const qps_limit = parseInt($("key-qps").value, 10) || 60;
     const res = await apiFetch("/api/v1/keys", {
@@ -888,11 +1721,16 @@
       body: JSON.stringify({ name, qps_limit }),
     });
     const data = await res.json();
-    if (res.ok && data.secret) {
+    if (!res.ok) {
+      $("key-modal-err").textContent = data.error || "Failed to issue API key";
+      return;
+    }
+    if (data.secret) {
       $("new-key-value").textContent = data.secret;
       $("new-key-box").classList.remove("hidden");
     }
     $("key-name").value = "";
+    closeKeyModal();
     refreshAll();
   });
 
@@ -903,79 +1741,81 @@
 
   $("test-up-btn").addEventListener("click", async () => {
     $("up-probe-msg").textContent = "Probing...";
-    const res = await apiFetch("/api/v1/upstreams/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base_url: $("up-url").value.trim(), api_key: $("up-key").value.trim() }),
-    });
-    const data = await res.json();
-    $("up-probe-msg").textContent = (data.reachable ? "Reachable: " : "Unreachable: ") + (data.message || "");
-  });
-
-  $("add-up-btn").addEventListener("click", async () => {
-    const name = $("up-name").value.trim();
+    const kind = $("up-kind").value;
     const base_url = $("up-url").value.trim();
-    if (!name || !base_url) return;
-    const models = $("up-models").value.split(",").map((s) => s.trim()).filter(Boolean);
-    await apiFetch("/api/v1/upstreams", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, base_url, api_key: $("up-key").value.trim(), models }),
-    });
-    $("up-name").value = "";
-    $("up-key").value = "";
-    refreshAll();
-  });
-
-  function endpointPayload(test) {
-    return {
-      name: $("ep-name").value.trim() || "probe",
-      base_url: $("ep-url").value.trim(),
-      api_key: $("ep-key").value.trim(),
-      models: $("ep-models").value.split(",").map((s) => s.trim()).filter(Boolean),
-      protocol: "openai_http",
-      test,
-    };
-  }
-
-  $("test-ep-btn").addEventListener("click", async () => {
-    $("ep-probe-msg").textContent = "Probing...";
-    const res = await apiFetch("/api/v1/endpoints", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(endpointPayload(true)),
-    });
+    const api_key = $("up-key").value.trim();
+    let res;
+    if (kind === "self_hosted") {
+      res = await apiFetch("/api/v1/endpoints", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: $("up-name").value.trim() || "probe",
+          base_url,
+          api_key,
+          protocol: "openai_http",
+          test: true,
+        }),
+      });
+    } else {
+      res = await apiFetch("/api/v1/upstreams/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url, api_key }),
+      });
+    }
     const data = await res.json();
     if (!res.ok) {
-      $("ep-probe-msg").textContent = "Error: " + (data.error || res.status);
+      $("up-probe-msg").textContent = "Error: " + (data.error || res.status);
       return;
     }
-    $("ep-probe-msg").textContent = (data.reachable ? "Reachable: " : "Unreachable: ") +
+    $("up-probe-msg").textContent = (data.reachable ? "Reachable: " : "Unreachable: ") +
       (data.message || "") + ((data.models || []).length ? " · models: " + data.models.join(", ") : "");
   });
 
-  $("add-ep-btn").addEventListener("click", async () => {
-    const payload = endpointPayload(false);
-    if (!payload.name || !payload.base_url) return;
-    const res = await apiFetch("/api/v1/endpoints", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    $("ep-probe-msg").textContent = res.ok
-      ? `Registered ${data.name} (status: ${data.status})`
-      : "Error: " + (data.error || res.status);
-    if (res.ok) {
-      $("ep-name").value = "";
-      $("ep-key").value = "";
+  $("upstream-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("up-modal-err").textContent = "";
+    const kind = $("up-kind").value;
+    const name = $("up-name").value.trim();
+    const base_url = $("up-url").value.trim();
+    if (!name || !base_url) {
+      $("up-modal-err").textContent = "Name and Base URL are required";
+      return;
     }
+    const models = $("up-models").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const api_key = $("up-key").value.trim();
+    let res;
+    if (kind === "self_hosted") {
+      res = await apiFetch("/api/v1/endpoints", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, base_url, api_key, models, protocol: "openai_http", test: false }),
+      });
+    } else {
+      res = await apiFetch("/api/v1/upstreams", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, base_url, api_key, models }),
+      });
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      $("up-modal-err").textContent = data.error || ("Error: " + res.status);
+      return;
+    }
+    $("up-name").value = "";
+    $("up-url").value = "";
+    $("up-key").value = "";
+    $("up-models").value = "";
+    closeUpModal();
     refreshAll();
   });
 
   checkAuthAndRefresh();
   setInterval(() => {
-    if (currentView !== "ext" && $("login-modal").classList.contains("hidden")) {
+    const loginPage = $("login-page");
+    if (currentView !== "ext" && (!loginPage || loginPage.classList.contains("hidden"))) {
       checkAuthAndRefresh();
     }
   }, 5000);

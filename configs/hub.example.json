@@ -1,6 +1,7 @@
 {
   "grpc_listen_addr": "0.0.0.0:9443",
   "http_listen_addr": "0.0.0.0:9800",
+  "admin_listen_addr": "",
   "heartbeat_interval_sec": 15,
   "deployment_timeout_sec": 90,
   "circuit_breaker_sec": 60,

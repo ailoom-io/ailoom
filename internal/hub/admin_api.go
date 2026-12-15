@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,11 +23,16 @@ const builtinAgentLogsAction = "__ailoom_logs"
 func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("/api/v1/auth/password", s.handleAuthPassword)
 	mux.HandleFunc("/api/v1/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("/api/v1/models", s.handleAdminModels)
+	mux.HandleFunc("/api/v1/models/upload", s.handleUploadModel)
+	mux.HandleFunc("/api/v1/models/download", s.handleDownloadModel)
+	mux.HandleFunc("/api/v1/models/resolve", s.handleResolveModelURL)
 	mux.HandleFunc("/api/v1/deployments", s.handleAdminDeployments)
 	mux.HandleFunc("/api/v1/deployments/weight", s.handleDeploymentWeight)
 	mux.HandleFunc("/api/v1/deployments/restart", s.handleDeploymentRestart)
+	mux.HandleFunc("/api/v1/services", s.handleAdminServices)
 	mux.HandleFunc("/api/v1/keys", s.handleAdminKeys)
 	mux.HandleFunc("/api/v1/upstreams", s.handleAdminUpstreams)
 	mux.HandleFunc("/api/v1/upstreams/test", s.handleTestUpstream)
@@ -43,7 +47,7 @@ func (s *Server) isAuthEnabled() bool {
 	if len(s.cfg.Auth.APIKeys) > 0 {
 		return true
 	}
-	if s.cfg.Auth.AdminUsername != "" && s.cfg.Auth.AdminPassword != "" {
+	if len(s.store.ListUsers()) > 0 {
 		return true
 	}
 	return len(s.store.ListAPIKeys()) > 0
@@ -51,12 +55,23 @@ func (s *Server) isAuthEnabled() bool {
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	enabled := s.isAuthEnabled()
-	authenticated := !enabled || s.isValidCredential(extractAPIKey(r))
+	token := extractAPIKey(r)
+	authenticated := !enabled || s.isValidCredential(token)
+	mustChange := false
+	username := ""
+	if sess, ok := s.lookupAdminSession(token); ok {
+		username = sess.Username
+		if user, uok := s.store.FindUser(sess.Username); uok {
+			mustChange = user.MustChangePassword
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_enabled":  enabled,
-		"admin_login":   s.cfg.Auth.AdminUsername != "" && s.cfg.Auth.AdminPassword != "",
-		"authenticated": authenticated,
-		"security_mode": s.creds.Info().SecurityProtocol,
+		"auth_enabled":         enabled,
+		"admin_login":          len(s.store.ListUsers()) > 0,
+		"authenticated":        authenticated,
+		"must_change_password": mustChange,
+		"username":             username,
+		"security_mode":        s.creds.Info().SecurityProtocol,
 	})
 }
 
@@ -96,14 +111,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Option 2: login with configured admin username/password -> issue 24h session token.
-	if s.cfg.Auth.AdminUsername == "" || s.cfg.Auth.AdminPassword == "" {
+	// Option 2: login with persisted admin account (salted PBKDF2-SHA256) -> issue 24h session token.
+	if len(s.store.ListUsers()) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "admin username/password login is not configured"})
 		return
 	}
-	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(s.cfg.Auth.AdminUsername)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.cfg.Auth.AdminPassword)) == 1
-	if !userOK || !passOK {
+	user, ok := s.store.VerifyUserPassword(req.Username, req.Password)
+	if !ok {
 		s.logger.Warnf("failed admin login user=%q from %s", req.Username, r.RemoteAddr)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
@@ -111,14 +125,66 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 	token := "sess-" + longRandToken()
 	s.sessMu.Lock()
-	s.adminSessions[token] = time.Now().Add(24 * time.Hour)
+	s.adminSessions[token] = adminSession{
+		Username:  user.Username,
+		Role:      user.Role,
+		ExpiresAt: time.Now().Add(24 * time.Hour),
+	}
 	s.sessMu.Unlock()
 
-	s.logger.Infof("admin logged in user=%q from %s", req.Username, r.RemoteAddr)
+	s.logger.Infof("admin logged in user=%q from %s", user.Username, r.RemoteAddr)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":      token,
-		"type":       "session",
-		"expires_in": 86400,
+		"token":                token,
+		"type":                 "session",
+		"username":             user.Username,
+		"role":                 user.Role,
+		"must_change_password": user.MustChangePassword,
+		"expires_in":           86400,
+	})
+}
+
+func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
+		return
+	}
+	sess, ok := s.lookupAdminSession(extractAPIKey(r))
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin session required"})
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if len(req.NewPassword) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new password must be at least 8 characters"})
+		return
+	}
+	if req.NewPassword == req.CurrentPassword {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new password must differ from current password"})
+		return
+	}
+	if isDefaultWeakPassword(req.NewPassword) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new password is too weak; please choose a stronger password"})
+		return
+	}
+	if _, valid := s.store.VerifyUserPassword(sess.Username, req.CurrentPassword); !valid {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password is incorrect"})
+		return
+	}
+	if err := s.store.UpdateUserPassword(sess.Username, req.NewPassword); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.logger.Infof("admin password updated user=%q from %s", sess.Username, r.RemoteAddr)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":               "password_updated",
+		"must_change_password": false,
 	})
 }
 
@@ -136,42 +202,6 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
 
-func (s *Server) handleAdminModels(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"models": s.store.ListModels()})
-	case http.MethodPost:
-		var m RegisteredModel
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&m); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-			return
-		}
-		if strings.TrimSpace(m.Name) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model name is required"})
-			return
-		}
-		if m.Version == "" {
-			m.Version = "v1.0.0"
-		}
-		if m.Framework == "" {
-			m.Framework = "ollama"
-		}
-		created := s.store.AddModel(m)
-		s.logger.Infof("registered model id=%s name=%s version=%s framework=%s", created.ID, created.Name, created.Version, created.Framework)
-		writeJSON(w, http.StatusCreated, created)
-	case http.MethodDelete:
-		id := r.URL.Query().Get("id")
-		if id == "" || !s.store.DeleteModel(id) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "model not found"})
-			return
-		}
-		s.logger.Infof("deleted model id=%s", id)
-		writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
-	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-	}
-}
-
 func (s *Server) handleAdminDeployments(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -187,6 +217,7 @@ func (s *Server) handleAdminDeployments(w http.ResponseWriter, r *http.Request) 
 			Replicas   int    `json:"replicas"`
 			Strategy   string `json:"strategy"`
 			Weight     *int   `json:"weight"`
+			SourceURL  string `json:"source_url"`
 			SHA256     string `json:"sha256"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
@@ -196,6 +227,31 @@ func (s *Server) handleAdminDeployments(w http.ResponseWriter, r *http.Request) 
 		if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.ModelID) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and model_id are required"})
 			return
+		}
+		req.Engine = normalizeEngineName(req.Engine)
+		// 若模型已在模型库注册，自动补齐 source_url / sha256 并校验「模型格式 ↔ 推理引擎」兼容性。
+		if regModel, found := s.store.FindModelByName(req.ModelID); found {
+			if req.Engine != "" && !isEngineCompatible(regModel.Format, req.Engine) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("engine %q is not compatible with model format %q (supported: %s)",
+						req.Engine, regModel.Format, strings.Join(compatibleEngines(regModel.Format), ", ")),
+				})
+				return
+			}
+			if strings.TrimSpace(req.SHA256) == "" {
+				req.SHA256 = regModel.SHA256
+			}
+			if strings.TrimSpace(req.SourceURL) == "" && regModel.SourceURL != "" {
+				if strings.HasPrefix(regModel.SourceURL, "/") && r.Host != "" {
+					scheme := "http"
+					if r.TLS != nil {
+						scheme = "https"
+					}
+					req.SourceURL = fmt.Sprintf("%s://%s%s", scheme, r.Host, regModel.SourceURL)
+				} else {
+					req.SourceURL = regModel.SourceURL
+				}
+			}
 		}
 		if req.TargetNode == "" {
 			req.TargetNode = "auto"
@@ -234,7 +290,8 @@ func (s *Server) handleAdminDeployments(w http.ResponseWriter, r *http.Request) 
 			Strategy:   req.Strategy,
 			Weight:     weight,
 			Revision:   1,
-			SHA256:     req.SHA256,
+			SourceURL:  strings.TrimSpace(req.SourceURL),
+			SHA256:     strings.TrimSpace(req.SHA256),
 			Status:     "pending",
 			Endpoint:   fmt.Sprintf("http://%s/v1/chat/completions", r.Host),
 		}
@@ -417,6 +474,7 @@ func (s *Server) deployOne(ctx context.Context, dep ServiceDeployment, index int
 	defer cancel()
 	res, err := sess.Deploy(callCtx, &ailoomv1.DeployModelRequest{
 		ModelId:      dep.ModelID,
+		SourceUrl:    dep.SourceURL,
 		Sha256:       dep.SHA256,
 		Backend:      dep.Backend,
 		Engine:       dep.Engine,

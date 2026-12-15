@@ -46,6 +46,7 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 
 	sess := t.hub.registry.RegisterControl(info, stream)
 	t.hub.alerts.Resolve(AlertNodeOffline, info.NodeID)
+	t.hub.metrics.SampleNow()
 	defer func() {
 		if t.hub.registry.UnregisterControl(info.NodeID, stream) {
 			t.hub.alerts.Raise(AlertNodeOffline, info.NodeID, "critical", "node "+info.NodeID+" disconnected from control stream")
@@ -90,7 +91,12 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 					models = []protocol.ModelDescriptor{}
 				}
 			}
-			sess.UpdateHeartbeat(toProtocolGPUs(p.Heartbeat.GetGpus()), models)
+			hadGPUs := len(sess.Info().GPUs) > 0
+			gpus := toProtocolGPUs(p.Heartbeat.GetGpus())
+			sess.UpdateHeartbeat(gpus, models)
+			if !hadGPUs && len(gpus) > 0 {
+				t.hub.metrics.SampleNow()
+			}
 		case *ailoomv1.AgentControlFrame_ActionResult:
 			sess.DeliverActionResult(frame.GetRequestId(), p.ActionResult)
 		case *ailoomv1.AgentControlFrame_DeployProgress:

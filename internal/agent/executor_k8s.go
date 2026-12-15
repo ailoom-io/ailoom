@@ -300,6 +300,7 @@ func (e *k8sExecutor) manifest(name string, spec DeploySpec) (string, error) {
 		"Image":           spec.Image,
 		"ImagePullPolicy": pullPolicy,
 		"Args":            argsJSON,
+		"Env":             spec.Env,
 		"InPort":          spec.InPort,
 		"GPUs":            gpus,
 		"RuntimeClass":    strings.TrimSpace(e.cfg.RuntimeClass),
@@ -343,6 +344,13 @@ spec:
           imagePullPolicy: {{.ImagePullPolicy}}
           {{- if .Args}}
           args: {{.Args}}
+          {{- end}}
+          {{- if .Env}}
+          env:
+          {{- range $k, $v := .Env}}
+            - name: {{$k}}
+              value: "{{$v}}"
+          {{- end}}
           {{- end}}
           ports:
             - containerPort: {{.InPort}}

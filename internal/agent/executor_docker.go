@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -53,6 +54,16 @@ func (e *dockerExecutor) Deploy(ctx context.Context, spec DeploySpec) (string, e
 	args = append(args, "-v", spec.ModelRoot+":/models:ro")
 	if strings.TrimSpace(e.cfg.Network) != "" {
 		args = append(args, "--network", e.cfg.Network)
+	}
+	if len(spec.Env) > 0 {
+		keys := make([]string, 0, len(spec.Env))
+		for k := range spec.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "-e", k+"="+spec.Env[k])
+		}
 	}
 	args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", spec.HostPort, spec.InPort))
 	args = append(args, spec.Image)
