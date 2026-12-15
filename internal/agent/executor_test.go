@@ -460,3 +460,92 @@ func contains(args []string, want string) bool {
 	}
 	return false
 }
+
+func TestDockerAndK8sExecutorReconcileSurvivingWorkloads(t *testing.T) {
+	// 1. Docker Reconcile recovers surviving ailoom.managed=true containers for this node.
+	dockerRunner := &fakeRunner{respond: func(_ string, args []string, _ []byte) ([]byte, error) {
+		switch {
+		case len(args) > 0 && args[0] == "ps":
+			return []byte("cid-survive-1\n"), nil
+		case len(args) > 0 && args[0] == "inspect":
+			return []byte(`[{
+				"Id": "cid-survive-1",
+				"Name": "/ailoom-edge-gpu-01-Qwen-Qwen2.5-7B-0",
+				"State": {"Running": true},
+				"Config": {
+					"Labels": {
+						"ailoom.managed": "true",
+						"ailoom.node": "edge-gpu-01",
+						"ailoom.model": "Qwen/Qwen2.5:7b",
+						"ailoom.engine": "vllm",
+						"ailoom.replica": "0",
+						"ailoom.host_port": "18234",
+						"ailoom.in_port": "8000"
+					}
+				}
+			}]`), nil
+		}
+		return nil, nil
+	}}
+	dExec := &dockerExecutor{
+		nodeID:    "edge-gpu-01",
+		cfg:       config.DockerConfig{Enabled: true, ModelRoot: "/data/models"},
+		modelRoot: "/data/models",
+		run:       dockerRunner.run,
+		logger:    testLogger(t),
+	}
+	survivedDocker, err := dExec.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("docker reconcile failed: %v", err)
+	}
+	if len(survivedDocker) != 1 || survivedDocker[0].ModelID != "Qwen/Qwen2.5:7b" || survivedDocker[0].HostPort != 18234 {
+		t.Fatalf("unexpected docker reconciled workloads: %+v", survivedDocker)
+	}
+
+	// 2. K8s Reconcile recovers surviving deployments and restarts loopback port-forward.
+	k8sRunner := &fakeRunner{respond: func(_ string, args []string, _ []byte) ([]byte, error) {
+		if contains(args, "get") && contains(args, "deployments") {
+			return []byte(`{
+				"items": [{
+					"metadata": {
+						"name": "ailoom-edge-gpu-01-qwen-0",
+						"annotations": {
+							"ailoom.io/model": "Qwen/Qwen2.5:7b",
+							"ailoom.io/engine": "vllm",
+							"ailoom.io/replica": "1",
+							"ailoom.io/host-port": "18333",
+							"ailoom.io/in-port": "8000"
+						}
+					}
+				}]
+			}`), nil
+		}
+		return nil, nil
+	}}
+	kExec := newFakeK8sExecutor(t, k8sRunner)
+	t.Cleanup(kExec.Close)
+	fwStarted := make(chan []string, 1)
+	kExec.startForward = func(ctx context.Context, args []string) error {
+		select {
+		case fwStarted <- args:
+		default:
+		}
+		<-ctx.Done()
+		return nil
+	}
+	survivedK8s, err := kExec.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("k8s reconcile failed: %v", err)
+	}
+	if len(survivedK8s) != 1 || survivedK8s[0].ModelID != "Qwen/Qwen2.5:7b" || survivedK8s[0].ReplicaIndex != 1 || survivedK8s[0].HostPort != 18333 {
+		t.Fatalf("unexpected k8s reconciled workloads: %+v", survivedK8s)
+	}
+	select {
+	case fwArgs := <-fwStarted:
+		if !strings.Contains(strings.Join(fwArgs, " "), "18333:8000") {
+			t.Fatalf("expected reconciled port-forward 18333:8000, got %v", fwArgs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected k8s reconcile to restart port-forward")
+	}
+}

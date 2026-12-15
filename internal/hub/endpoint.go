@@ -1,13 +1,11 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -18,37 +16,29 @@ const (
 )
 
 type endpointProbeResult struct {
-	OK        bool
-	Models    []string
-	LatencyMS int64
-	Err       string
+	OK         bool
+	HTTPStatus int
+	Models     []string
+	LatencyMS  int64
+	Err        string
 }
 
-// validateEndpointProtocol 归一化外部端点协议。当前只支持 OpenAI 兼容 HTTP，
-// Triton v2 适配留在 P1-7，遇到时明确拒绝而不是静默降级。
 func validateEndpointProtocol(protocol string) (string, error) {
 	switch protocol {
 	case "", "openai_http":
 		return "openai_http", nil
 	case "triton_v2":
-		return "", fmt.Errorf("protocol triton_v2 is not implemented yet (P1-7); use openai_http")
+		return "", fmt.Errorf("protocol triton_v2 is not implemented yet; use openai_http")
 	default:
 		return "", fmt.Errorf("unknown protocol %q (only openai_http is supported)", protocol)
 	}
 }
 
 func validateEndpointBaseURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid base_url %q", raw)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("base_url must start with http:// or https://")
-	}
-	return nil
+	return validateOutboundURL(raw)
 }
 
-// probeEndpoint 通过 GET {base_url}/v1/models 判断端点可用性，同时取回模型清单。
+// probeEndpoint 通过 GET {base_url}/v1/models 判断外部上游可用性并取回模型清单。
 func probeEndpoint(ctx context.Context, ep ExternalEndpoint) endpointProbeResult {
 	probeCtx, cancel := context.WithTimeout(ctx, endpointProbeTimeout)
 	defer cancel()
@@ -70,7 +60,11 @@ func probeEndpoint(ctx context.Context, ep ExternalEndpoint) endpointProbeResult
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return endpointProbeResult{LatencyMS: latency, Err: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		return endpointProbeResult{
+			HTTPStatus: resp.StatusCode,
+			LatencyMS:  latency,
+			Err:        fmt.Sprintf("HTTP %d", resp.StatusCode),
+		}
 	}
 
 	var payload struct {
@@ -86,17 +80,21 @@ func probeEndpoint(ctx context.Context, ep ExternalEndpoint) endpointProbeResult
 			}
 		}
 	}
-	return endpointProbeResult{OK: true, Models: models, LatencyMS: latency}
+	return endpointProbeResult{OK: true, HTTPStatus: resp.StatusCode, Models: models, LatencyMS: latency}
 }
 
 func probeMessage(res endpointProbeResult) string {
 	if res.OK {
-		return fmt.Sprintf("HTTP 200 (%dms)", res.LatencyMS)
+		code := res.HTTPStatus
+		if code == 0 {
+			code = http.StatusOK
+		}
+		return fmt.Sprintf("HTTP %d (%dms)", code, res.LatencyMS)
 	}
 	return fmt.Sprintf("unreachable: %s (%dms)", res.Err, res.LatencyMS)
 }
 
-// runEndpointHealthLoop 周期探测所有登记的外部端点，维护 online / offline 状态。
+// runEndpointHealthLoop 周期探测所有开启了 HealthCheck 的统一外部上游（默认含全部 self_hosted）。
 func (s *Server) runEndpointHealthLoop(ctx context.Context) {
 	s.probeEndpoints(ctx)
 	ticker := time.NewTicker(endpointProbeInterval)
@@ -112,7 +110,10 @@ func (s *Server) runEndpointHealthLoop(ctx context.Context) {
 }
 
 func (s *Server) probeEndpoints(ctx context.Context) {
-	for _, ep := range s.store.ListEndpoints() {
+	for _, ep := range s.store.ListAllUpstreams() {
+		if !ep.HealthCheck {
+			continue
+		}
 		res := probeEndpoint(ctx, ep)
 		status := "offline"
 		if res.OK {
@@ -121,111 +122,203 @@ func (s *Server) probeEndpoints(ctx context.Context) {
 		s.store.UpdateEndpointHealth(ep.ID, status, res.LatencyMS, res.Err, res.Models)
 		switch {
 		case res.OK && ep.Status == "offline":
-			s.logger.Infof("external endpoint recovered: name=%s base_url=%s latency=%dms", ep.Name, ep.BaseURL, res.LatencyMS)
+			s.logger.Infof("external upstream recovered: name=%s kind=%s base_url=%s latency=%dms", ep.Name, ep.Kind, ep.BaseURL, res.LatencyMS)
 		case !res.OK && ep.Status == "online":
-			s.logger.Warnf("external endpoint lost: name=%s base_url=%s reason=%s", ep.Name, ep.BaseURL, res.Err)
+			s.logger.Warnf("external upstream lost: name=%s kind=%s base_url=%s reason=%s", ep.Name, ep.Kind, ep.BaseURL, res.Err)
 		}
 	}
 }
 
-// findEndpointCandidates 返回可承接该模型的外部端点：优先声明了该模型的，
-// 其次是不限定模型（models 为空）的端点；离线端点不参与路由。
-func (s *Server) findEndpointCandidates(modelID string) []ExternalEndpoint {
-	var exact, anyModel []ExternalEndpoint
-	for _, ep := range s.store.ListEndpoints() {
-		if ep.Status != "online" || ep.Protocol != "openai_http" {
-			continue
+// handleAdminUpstreams 统一管理所有外部上游（cloud_api + self_hosted）：
+//   - GET    返回统一列表 items（含两种 kind，已脱敏 api_key）及旧字段 upstreams 兼容投影；
+//   - POST   新增/编辑或 test=true 探测连通性；
+//   - DELETE 按 ?id= 或 ?name= 删除。
+func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		items := s.store.ListAllUpstreams()
+		for i := range items {
+			items[i].APIKey = maskSecret(items[i].APIKey)
 		}
-		if len(ep.Models) == 0 {
-			anyModel = append(anyModel, ep)
-			continue
+		legacy := s.store.ListUpstreams()
+		for i := range legacy {
+			legacy[i].APIKey = maskSecret(legacy[i].APIKey)
 		}
-		for _, m := range ep.Models {
-			if m == modelID {
-				exact = append(exact, ep)
-				break
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":     items,
+			"upstreams": legacy,
+		})
+
+	case http.MethodPost:
+		var req struct {
+			ID          string            `json:"id"`
+			Name        string            `json:"name"`
+			Kind        string            `json:"kind"` // cloud_api (default on /upstreams) | self_hosted
+			Protocol    string            `json:"protocol"`
+			BaseURL     string            `json:"base_url"`
+			APIKey      string            `json:"api_key"`
+			Models      []string          `json:"models"`
+			HealthCheck *bool             `json:"health_check"`
+			Labels      map[string]string `json:"labels"`
+			Test        bool              `json:"test"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		if kind == "" {
+			kind = UpstreamKindCloudAPI
+		}
+		if kind != UpstreamKindCloudAPI && kind != UpstreamKindSelfHosted {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind must be cloud_api or self_hosted"})
+			return
+		}
+		protocol, err := validateEndpointProtocol(req.Protocol)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.BaseURL) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "base_url is required"})
+			return
+		}
+		if err := validateEndpointBaseURL(req.BaseURL); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if !req.Test && strings.TrimSpace(req.Name) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+			return
+		}
+
+		apiKey := strings.TrimSpace(req.APIKey)
+		// 编辑模式下若前端未重填密钥，探测时自动复用已保存的密钥
+		if (apiKey == "" || strings.Contains(apiKey, "****")) && (req.ID != "" || req.Name != "") {
+			lookupKey := req.ID
+			if lookupKey == "" {
+				lookupKey = req.Name
+			}
+			if existing, ok := s.store.GetEndpoint(lookupKey); ok {
+				apiKey = existing.APIKey
 			}
 		}
-	}
-	if len(exact) > 0 {
-		return exact
-	}
-	return anyModel
-}
 
-// forwardToEndpointCandidates 依次尝试外部端点，返回 true 表示已经写过响应。
-func (s *Server) forwardToEndpointCandidates(w http.ResponseWriter, r *http.Request, model string, body []byte) bool {
-	candidates := s.findEndpointCandidates(model)
-	var lastErr error
-	for _, ep := range candidates {
-		if err := s.forwardEndpoint(w, r, ep, model, body); err != nil {
-			lastErr = err
-			s.logger.Warnf("external endpoint failed: name=%s model=%s error=%v", ep.Name, model, err)
-			continue
+		healthCheck := kind == UpstreamKindSelfHosted
+		if req.HealthCheck != nil {
+			healthCheck = *req.HealthCheck
 		}
-		return true
-	}
-	if lastErr != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "all external endpoints failed: " + lastErr.Error()})
-		return true
-	}
-	return false
-}
 
-// forwardEndpoint 透传 OpenAI 兼容请求。返回 error 表示尚未写出任何响应字节，
-// 调用方可以安全地尝试下一个端点。
-func (s *Server) forwardEndpoint(w http.ResponseWriter, r *http.Request, ep ExternalEndpoint, model string, body []byte) error {
-	targetURL := strings.TrimRight(ep.BaseURL, "/") + r.URL.Path
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
-	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if accept := r.Header.Get("Accept"); accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if ep.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+ep.APIKey)
-	}
+		ep := ExternalEndpoint{
+			ID:          strings.TrimSpace(req.ID),
+			Name:        strings.TrimSpace(req.Name),
+			Kind:        kind,
+			Protocol:    protocol,
+			BaseURL:     strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"),
+			APIKey:      apiKey,
+			Models:      req.Models,
+			HealthCheck: healthCheck,
+			Labels:      req.Labels,
+		}
 
-	start := time.Now()
-	resp, err := s.endpointClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	w.Header().Set("X-AILoom-Endpoint-ID", ep.ID)
-	w.WriteHeader(resp.StatusCode)
-
-	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, 4096)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				break
+		if req.Test {
+			res := probeEndpoint(r.Context(), ep)
+			reachable := res.OK
+			if kind == UpstreamKindCloudAPI && res.HTTPStatus > 0 && res.HTTPStatus < 500 {
+				reachable = true
 			}
-			if flusher != nil {
-				flusher.Flush()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"reachable":   reachable,
+				"http_status": res.HTTPStatus,
+				"latency_ms":  res.LatencyMS,
+				"models":      res.Models,
+				"message":     probeMessage(res),
+			})
+			return
+		}
+
+		if healthCheck {
+			res := probeEndpoint(r.Context(), ep)
+			if res.OK {
+				ep.Status = "online"
+			} else {
+				ep.Status = "offline"
 			}
+			ep.LastLatencyMS = res.LatencyMS
+			ep.LastCheckAt = time.Now().UTC().Format(time.RFC3339)
+			ep.LastError = res.Err
+			if len(ep.Models) == 0 {
+				ep.Models = res.Models
+			}
+		} else {
+			ep.Status = "online"
 		}
-		if readErr != nil {
-			break
+
+		saved := s.store.SaveEndpoint(ep)
+		s.logger.Infof("saved external upstream: id=%s name=%s kind=%s base_url=%s status=%s models=%d",
+			saved.ID, saved.Name, saved.Kind, saved.BaseURL, saved.Status, len(saved.Models))
+		saved.APIKey = maskSecret(saved.APIKey)
+		writeJSON(w, http.StatusCreated, saved)
+
+	case http.MethodDelete:
+		target := strings.TrimSpace(r.URL.Query().Get("id"))
+		if target == "" {
+			target = strings.TrimSpace(r.URL.Query().Get("name"))
 		}
+		if target == "" || !s.store.DeleteUpstream(target) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream not found"})
+			return
+		}
+		s.logger.Infof("deleted external upstream: %s", target)
+		writeJSON(w, http.StatusOK, map[string]string{"deleted": target})
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
-	s.metrics.RecordLatency(model, "endpoint:"+ep.Name, time.Since(start).Milliseconds(), resp.StatusCode < 500)
-	s.logger.Infof("routing model=%s → endpoint=%s status=%d", model, ep.Name, resp.StatusCode)
-	return nil
 }
 
-// handleAdminEndpoints 管理外部端点：GET 列表 / POST 登记（test=true 仅探测）/ DELETE 删除。
+// handleTestUpstream 兼容旧接口 POST /api/v1/upstreams/test。
+func (s *Server) handleTestUpstream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || strings.TrimSpace(req.BaseURL) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "base_url is required"})
+		return
+	}
+	if err := validateEndpointBaseURL(req.BaseURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if (apiKey == "" || strings.Contains(apiKey, "****")) && (req.ID != "" || req.Name != "") {
+		key := req.ID
+		if key == "" {
+			key = req.Name
+		}
+		if existing, ok := s.store.GetEndpoint(key); ok {
+			apiKey = existing.APIKey
+		}
+	}
+	res := probeEndpoint(r.Context(), ExternalEndpoint{BaseURL: req.BaseURL, APIKey: apiKey})
+	reachable := res.OK || (res.HTTPStatus > 0 && res.HTTPStatus < 500)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reachable":   reachable,
+		"http_status": res.HTTPStatus,
+		"latency_ms":  res.LatencyMS,
+		"models":      res.Models,
+		"message":     probeMessage(res),
+	})
+}
+
+// handleAdminEndpoints 保持旧接口 /api/v1/endpoints 兼容（默认操作 kind=self_hosted 记录）。
 func (s *Server) handleAdminEndpoints(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -262,9 +355,20 @@ func (s *Server) handleAdminEndpoints(w http.ResponseWriter, r *http.Request) {
 		}
 
 		ep := req.ExternalEndpoint
+		ep.Kind = UpstreamKindSelfHosted
+		ep.HealthCheck = true
 		ep.Protocol = protocol
 		ep.Name = strings.TrimSpace(ep.Name)
 		ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
+		if (ep.APIKey == "" || strings.Contains(ep.APIKey, "****")) && (ep.ID != "" || ep.Name != "") {
+			key := ep.ID
+			if key == "" {
+				key = ep.Name
+			}
+			if existing, ok := s.store.GetEndpoint(key); ok {
+				ep.APIKey = existing.APIKey
+			}
+		}
 
 		res := probeEndpoint(r.Context(), ep)
 		if req.Test {

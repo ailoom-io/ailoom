@@ -17,6 +17,8 @@ type (
 	UpstreamConfig  = config.UpstreamConfig
 	HubConfig       = config.HubConfig
 	AIBackendConfig = config.AIBackendConfig
+	DockerConfig    = config.DockerConfig
+	K8sConfig       = config.K8sConfig
 	ParamRule       = config.ParamRule
 	ActionConfig    = config.ActionConfig
 	AgentConfig     = config.AgentConfig
@@ -58,6 +60,10 @@ func (h *Hub) GRPCAddr() string {
 
 func (h *Hub) HTTPAddr() string {
 	return h.srv.HTTPAddr()
+}
+
+func (h *Hub) AdminAddr() string {
+	return h.srv.AdminAddr()
 }
 
 // UseExtension registers a third-party backend and/or Web UI extension on this Hub.

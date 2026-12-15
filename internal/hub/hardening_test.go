@@ -616,3 +616,161 @@ type fakeInferStream struct {
 }
 
 func (f *fakeInferStream) Send(*ailoomv1.InferenceHubFrame) error { return nil }
+
+func TestDynamicAPIKeyBlockedFromAdminAndMetricsAndSignedDownloadWorks(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "hub-state.json")
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+		Auth: config.AuthConfig{
+			APIKeys:       []string{"root-admin-key"},
+			AdminUsername: "admin",
+			AdminPassword: "StrongPassword!2026",
+		},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	_, bizSecret := srv.store.CreateAPIKey("biz-caller", 60, nil)
+	handler := srv.authMiddleware(srv.adminMux)
+
+	// 1. Dynamic sk-ailoom-* key is allowed on /v1/models (200), but FORBIDDEN (403) on /api/v1/*, /metrics, and admin login.
+	v1Req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	v1Req.Header.Set("Authorization", "Bearer "+bizSecret)
+	v1Rec := httptest.NewRecorder()
+	handler.ServeHTTP(v1Rec, v1Req)
+	if v1Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /v1/models for dynamic API key, got %d", v1Rec.Code)
+	}
+
+	for _, adminPath := range []string{"/api/v1/keys", "/api/v1/deployments", "/metrics"} {
+		req := httptest.NewRequest(http.MethodGet, adminPath, nil)
+		req.Header.Set("Authorization", "Bearer "+bizSecret)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for dynamic API key on %s, got %d: %s", adminPath, rec.Code, rec.Body.String())
+		}
+	}
+
+	loginBizReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		bytes.NewBufferString(`{"api_key":"`+bizSecret+`"}`))
+	loginBizRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginBizRec, loginBizReq)
+	if loginBizRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when trying to login to admin console with dynamic inference key, got %d", loginBizRec.Code)
+	}
+
+	// 2. Unauthenticated /metrics is rejected with 401, while static root API key is allowed (200).
+	unauthMetrics := httptest.NewRecorder()
+	handler.ServeHTTP(unauthMetrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if unauthMetrics.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /metrics, got %d", unauthMetrics.Code)
+	}
+
+	rootMetricsReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rootMetricsReq.Header.Set("Authorization", "Bearer root-admin-key")
+	rootMetricsRec := httptest.NewRecorder()
+	handler.ServeHTTP(rootMetricsRec, rootMetricsReq)
+	if rootMetricsRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics with static root key, got %d", rootMetricsRec.Code)
+	}
+
+	// 3. Upload a model and verify HMAC-signed temporary URL allows unauthenticated Agent download while unsigned/expired fail.
+	var upBuf bytes.Buffer
+	mw := multipart.NewWriter(&upBuf)
+	fw, _ := mw.CreateFormFile("file", "signed.gguf")
+	_, _ = fw.Write([]byte("signed-model-weights"))
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/models/upload", &upBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.Header.Set("Authorization", "Bearer root-admin-key")
+	upRec := httptest.NewRecorder()
+	handler.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var uploaded RegisteredModel
+	_ = json.Unmarshal(upRec.Body.Bytes(), &uploaded)
+
+	// Unsigned GET without Authorization must return 401.
+	unsignedRec := httptest.NewRecorder()
+	handler.ServeHTTP(unsignedRec, httptest.NewRequest(http.MethodGet, uploaded.SourceURL, nil))
+	if unsignedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned model download without token, got %d", unsignedRec.Code)
+	}
+
+	// Valid HMAC signed URL succeeds with 200 and exact payload.
+	signedURL := srv.signModelDownloadURL("http://127.0.0.1:9800"+uploaded.SourceURL, time.Hour)
+	signedRec := httptest.NewRecorder()
+	handler.ServeHTTP(signedRec, httptest.NewRequest(http.MethodGet, signedURL, nil))
+	if signedRec.Code != http.StatusOK || signedRec.Body.String() != "signed-model-weights" {
+		t.Fatalf("expected 200 for HMAC-signed model download, got %d %q", signedRec.Code, signedRec.Body.String())
+	}
+
+	// Tampered signature must return 401.
+	tamperedRec := httptest.NewRecorder()
+	handler.ServeHTTP(tamperedRec, httptest.NewRequest(http.MethodGet, signedURL+"00", nil))
+	if tamperedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for tampered signature, got %d", tamperedRec.Code)
+	}
+
+	// 4. SSRF cloud metadata guard blocks 169.254.169.254 and 100.100.100.200 while allowing local self-hosted endpoints.
+	for _, blocked := range []string{"http://169.254.169.254/latest/meta-data", "http://100.100.100.200/latest/meta-data", "http://metadata.google.internal/computeMetadata/v1/"} {
+		if err := validateOutboundURL(blocked); err == nil {
+			t.Fatalf("expected SSRF metadata guard to block %s", blocked)
+		}
+	}
+	if err := validateOutboundURL("http://127.0.0.1:8000"); err != nil {
+		t.Fatalf("expected local loopback to remain allowed for self-hosted inference, got %v", err)
+	}
+}
+
+func TestUnifiedUpstreamsMigrationAndEmbeddedESModules(t *testing.T) {
+	// 1. Write a legacy hub-state.json containing separate "upstreams" and "endpoints" arrays.
+	statePath := filepath.Join(t.TempDir(), "hub-state.json")
+	legacyJSON := `{
+		"upstreams": [{"name":"deepseek","base_url":"https://api.deepseek.com","api_key":"sk-legacy-123456","models":["deepseek-chat"]}],
+		"endpoints": [{"id":"ep-1","name":"local-vllm","protocol":"openai_http","base_url":"http://127.0.0.1:8000","models":["qwen"],"status":"online"}]
+	}`
+	if err := os.WriteFile(statePath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+
+	all := srv.store.ListAllUpstreams()
+	if len(all) != 2 {
+		t.Fatalf("expected 2 unified upstreams after migration, got %d: %+v", len(all), all)
+	}
+
+	// GET /api/v1/upstreams returns unified items with masked API keys.
+	getRec := httptest.NewRecorder()
+	srv.handleAdminUpstreams(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/upstreams", nil))
+	if getRec.Code != http.StatusOK || strings.Contains(getRec.Body.String(), "sk-legacy-123456") {
+		t.Fatalf("unexpected GET /api/v1/upstreams: %d %s", getRec.Code, getRec.Body.String())
+	}
+	if !strings.Contains(getRec.Body.String(), `"kind":"cloud_api"`) || !strings.Contains(getRec.Body.String(), `"kind":"self_hosted"`) {
+		t.Fatalf("expected both cloud_api and self_hosted in unified items: %s", getRec.Body.String())
+	}
+
+	// 2. Embedded Web UI serves /app.js and native ES submodules under /js/*.js.
+	for _, assetPath := range []string{"/", "/app.js", "/js/dom.js", "/js/services_upstreams_keys.js"} {
+		rec := httptest.NewRecorder()
+		srv.adminMux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, assetPath, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("expected 200 non-empty embedded asset %s, got %d", assetPath, rec.Code)
+		}
+	}
+}

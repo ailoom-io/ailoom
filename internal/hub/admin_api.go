@@ -13,7 +13,6 @@ import (
 	"time"
 
 	ailoomv1 "github.com/ailoom-io/ailoom/gen/go/ailoom/v1"
-	"github.com/ailoom-io/ailoom/internal/config"
 	"github.com/ailoom-io/ailoom/internal/logging"
 	"github.com/ailoom-io/ailoom/internal/protocol"
 )
@@ -57,7 +56,7 @@ func (s *Server) isAuthEnabled() bool {
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	enabled := s.isAuthEnabled()
 	token := extractAPIKey(r)
-	authenticated := !enabled || s.isValidCredential(token)
+	authenticated := !enabled || s.isAdminCredential(token)
 	mustChange := false
 	username := ""
 	if sess, ok := s.lookupAdminSession(token); ok {
@@ -101,9 +100,15 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Option 1: login directly with a valid API Key.
+	// Option 1: login directly with a static root API Key configured in hub.json.
 	if req.APIKey != "" {
-		if !s.isValidCredential(req.APIKey) {
+		if !s.isAdminCredential(req.APIKey) {
+			if s.isDynamicAPIKey(req.APIKey) {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "inference API keys are only valid for /v1/* gateway calls, not admin console login",
+				})
+				return
+			}
 			s.logger.Warnf("failed API key login from %s", r.RemoteAddr)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid API key"})
 			return
@@ -243,15 +248,7 @@ func (s *Server) handleAdminDeployments(w http.ResponseWriter, r *http.Request) 
 				req.SHA256 = regModel.SHA256
 			}
 			if strings.TrimSpace(req.SourceURL) == "" && regModel.SourceURL != "" {
-				if strings.HasPrefix(regModel.SourceURL, "/") && r.Host != "" {
-					scheme := "http"
-					if r.TLS != nil {
-						scheme = "https"
-					}
-					req.SourceURL = fmt.Sprintf("%s://%s%s", scheme, r.Host, regModel.SourceURL)
-				} else {
-					req.SourceURL = regModel.SourceURL
-				}
+				req.SourceURL = s.resolveHubDownloadURL(regModel.SourceURL, r.Host, r.TLS != nil)
 			}
 		}
 		if req.TargetNode == "" {
@@ -475,7 +472,7 @@ func (s *Server) deployOne(ctx context.Context, dep ServiceDeployment, index int
 	defer cancel()
 	res, err := sess.Deploy(callCtx, &ailoomv1.DeployModelRequest{
 		ModelId:      dep.ModelID,
-		SourceUrl:    dep.SourceURL,
+		SourceUrl:    s.signModelDownloadURL(dep.SourceURL, 2*time.Hour),
 		Sha256:       dep.SHA256,
 		Backend:      dep.Backend,
 		Engine:       dep.Engine,
@@ -733,87 +730,6 @@ func maskSecret(secret string) string {
 		return "****"
 	}
 	return ""
-}
-
-func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		// Mask secret API keys before returning to UI.
-		list := s.store.ListUpstreams()
-		masked := make([]config.UpstreamConfig, len(list))
-		for i, u := range list {
-			u.APIKey = maskSecret(u.APIKey)
-			masked[i] = u
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"upstreams": masked})
-	case http.MethodPost:
-		var u config.UpstreamConfig
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&u); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-			return
-		}
-		if err := s.store.AddUpstream(u); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		s.upstreams.Reload(s.store.ListUpstreams())
-		s.logger.Infof("saved upstream provider name=%s base_url=%s models=%d", u.Name, u.BaseURL, len(u.Models))
-		writeJSON(w, http.StatusCreated, map[string]string{"status": "saved", "name": u.Name})
-	case http.MethodDelete:
-		name := r.URL.Query().Get("name")
-		if name == "" || !s.store.DeleteUpstream(name) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream not found"})
-			return
-		}
-		s.upstreams.Reload(s.store.ListUpstreams())
-		s.logger.Infof("deleted upstream provider name=%s", name)
-		writeJSON(w, http.StatusOK, map[string]string{"deleted": name})
-	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-	}
-}
-
-func (s *Server) handleTestUpstream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
-		return
-	}
-	var req struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || strings.TrimSpace(req.BaseURL) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "base_url is required"})
-		return
-	}
-	probeURL := strings.TrimRight(req.BaseURL, "/") + "/v1/models"
-	t0 := time.Now()
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, probeURL, nil)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"reachable": false, "message": err.Error()})
-		return
-	}
-	if req.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
-	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(httpReq)
-	latMs := time.Since(t0).Milliseconds()
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"reachable":  false,
-			"latency_ms": latMs,
-			"message":    err.Error(),
-		})
-		return
-	}
-	defer resp.Body.Close()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"reachable":   resp.StatusCode < 500,
-		"http_status": resp.StatusCode,
-		"latency_ms":  latMs,
-		"message":     fmt.Sprintf("HTTP %d (%dms)", resp.StatusCode, latMs),
-	})
 }
 
 func (s *Server) handleHubLogs(w http.ResponseWriter, r *http.Request) {

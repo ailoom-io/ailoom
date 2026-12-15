@@ -1,8 +1,10 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os/exec"
@@ -10,6 +12,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	defaultTimeoutSec   = 8
+	staleCacheMaxStreak = 4
+	staleCacheMaxAge    = 2 * time.Minute
 )
 
 // Metrics represents a single accelerator's runtime telemetry (GPU, NPU, TPU, Apple Silicon, or custom hardware).
@@ -73,7 +81,7 @@ func New(cfg Config) (Collector, error) {
 func init() {
 	Register("auto", func(cfg Config) (Collector, error) {
 		if _, err := exec.LookPath("nvidia-smi"); err == nil {
-			return &nvidiaSMICollector{timeout: resolveTimeout(cfg.TimeoutSec)}, nil
+			return newNvidiaSMICollector(resolveTimeout(cfg.TimeoutSec)), nil
 		}
 		return &noopCollector{}, nil
 	})
@@ -81,7 +89,7 @@ func init() {
 		return &noopCollector{}, nil
 	})
 	Register("nvidia_smi", func(cfg Config) (Collector, error) {
-		return &nvidiaSMICollector{timeout: resolveTimeout(cfg.TimeoutSec)}, nil
+		return newNvidiaSMICollector(resolveTimeout(cfg.TimeoutSec)), nil
 	})
 	Register("exec_json", func(cfg Config) (Collector, error) {
 		if len(cfg.Command) == 0 || cfg.Command[0] == "" {
@@ -105,7 +113,7 @@ func init() {
 
 func resolveTimeout(sec int) time.Duration {
 	if sec <= 0 {
-		return 3 * time.Second
+		return defaultTimeoutSec * time.Second
 	}
 	return time.Duration(sec) * time.Second
 }
@@ -116,25 +124,76 @@ func (c *noopCollector) Collect(_ context.Context) ([]Metrics, error) {
 	return nil, nil
 }
 
-// nvidiaSMICollector parses standard nvidia-smi CSV output without cgo/NVML dependencies.
+// nvidiaSMICollector parses standard nvidia-smi CSV output without cgo/NVML dependencies,
+// and retains the last valid GPU snapshot across transient dGPU wake timeouts.
 type nvidiaSMICollector struct {
 	timeout time.Duration
+	run     func(ctx context.Context) ([]byte, string, error)
+
+	mu         sync.Mutex
+	lastGood   []Metrics
+	lastGoodAt time.Time
+	failStreak int
+}
+
+func newNvidiaSMICollector(timeout time.Duration) *nvidiaSMICollector {
+	return &nvidiaSMICollector{
+		timeout: timeout,
+		run: func(ctx context.Context) ([]byte, string, error) {
+			cmd := exec.CommandContext(ctx,
+				"nvidia-smi",
+				"--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+				"--format=csv,noheader,nounits",
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			return stdout.Bytes(), strings.TrimSpace(stderr.String()), err
+		},
+	}
+}
+
+func formatExecError(bin string, timeout time.Duration, runCtxErr error, err error, stderr string) error {
+	if errors.Is(runCtxErr, context.DeadlineExceeded) {
+		return fmt.Errorf("%s timed out after %s (GPU may be waking from power-saving state)", bin, timeout)
+	}
+	if stderr != "" {
+		firstLine := stderr
+		if idx := strings.IndexAny(firstLine, "\r\n"); idx >= 0 {
+			firstLine = strings.TrimSpace(firstLine[:idx])
+		}
+		if firstLine != "" {
+			return fmt.Errorf("%s failed (%v): %s", bin, err, firstLine)
+		}
+	}
+	return fmt.Errorf("%s failed: %w", bin, err)
 }
 
 func (c *nvidiaSMICollector) Collect(ctx context.Context) ([]Metrics, error) {
 	runCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx,
-		"nvidia-smi",
-		"--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
-		"--format=csv,noheader,nounits",
-	)
-	out, err := cmd.Output()
+	out, stderr, err := c.run(runCtx)
 	if err != nil {
-		return nil, err
+		wrapped := formatExecError("nvidia-smi", c.timeout, runCtx.Err(), err, stderr)
+		c.mu.Lock()
+		c.failStreak++
+		var fallback []Metrics
+		if len(c.lastGood) > 0 && c.failStreak <= staleCacheMaxStreak && time.Since(c.lastGoodAt) <= staleCacheMaxAge {
+			fallback = append([]Metrics(nil), c.lastGood...)
+		}
+		c.mu.Unlock()
+		return fallback, wrapped
 	}
-	return parseNvidiaCSV(string(out)), nil
+
+	parsed := parseNvidiaCSV(string(out))
+	c.mu.Lock()
+	c.failStreak = 0
+	c.lastGood = append([]Metrics(nil), parsed...)
+	c.lastGoodAt = time.Now()
+	c.mu.Unlock()
+	return parsed, nil
 }
 
 func parseNvidiaCSV(raw string) []Metrics {
@@ -178,12 +237,14 @@ func (c *execJSONCollector) Collect(ctx context.Context) ([]Metrics, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, c.command[0], c.command[1:]...)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, formatExecError(c.command[0], c.timeout, runCtx.Err(), err, strings.TrimSpace(stderr.String()))
 	}
 	var metrics []Metrics
-	if err := json.Unmarshal(out, &metrics); err != nil {
+	if err := json.Unmarshal(stdout.Bytes(), &metrics); err != nil {
 		return nil, fmt.Errorf("parse exec_json telemetry: %w", err)
 	}
 	return metrics, nil

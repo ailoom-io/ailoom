@@ -7,6 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"text/template"
@@ -20,6 +21,11 @@ const (
 	k8sManagedByLabel   = "app.kubernetes.io/managed-by"
 	k8sWorkloadLabel    = "ailoom.workload"
 	k8sNodeLabel        = "ailoom.node"
+	k8sModelAnnot       = "ailoom.io/model"
+	k8sEngineAnnot      = "ailoom.io/engine"
+	k8sReplicaAnnot     = "ailoom.io/replica"
+	k8sHostPortAnnot    = "ailoom.io/host-port"
+	k8sInPortAnnot      = "ailoom.io/in-port"
 	defaultK8sNamespace = "ailoom"
 	defaultRolloutSec   = 300
 )
@@ -297,6 +303,10 @@ func (e *k8sExecutor) manifest(name string, spec DeploySpec) (string, error) {
 		"Namespace":       e.namespace(),
 		"Node":            k8sLabelValue(e.nodeID),
 		"NodeName":        e.nodeID,
+		"ModelID":         spec.ModelID,
+		"Engine":          spec.Engine,
+		"ReplicaIndex":    spec.ReplicaIndex,
+		"HostPort":        spec.HostPort,
 		"Image":           spec.Image,
 		"ImagePullPolicy": pullPolicy,
 		"Args":            argsJSON,
@@ -323,6 +333,12 @@ metadata:
     app.kubernetes.io/managed-by: ailoom
     ailoom.workload: {{.Name}}
     ailoom.node: {{.Node}}
+  annotations:
+    ailoom.io/model: {{printf "%q" .ModelID}}
+    ailoom.io/engine: {{printf "%q" .Engine}}
+    ailoom.io/replica: "{{.ReplicaIndex}}"
+    ailoom.io/host-port: "{{.HostPort}}"
+    ailoom.io/in-port: "{{.InPort}}"
 spec:
   replicas: 1
   selector:
@@ -381,6 +397,56 @@ spec:
     - port: {{.InPort}}
       targetPort: {{.InPort}}
 `))
+
+// Reconcile 扫描集群中属于当前节点的受管 K8s Deployment，自动重建 port-forward 并返回存活实例清单。
+func (e *k8sExecutor) Reconcile(ctx context.Context) ([]ReconciledWorkload, error) {
+	selector := fmt.Sprintf("%s=ailoom,%s=%s", k8sManagedByLabel, k8sNodeLabel, k8sLabelValue(e.nodeID))
+	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	rawJSON, err := e.run(qCtx, nil, "kubectl", e.argsFor("get", "deployments", "-l", selector, "-o", "json")...)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl get deployments reconcile: %w", err)
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name        string            `json:"name"`
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rawJSON, &list); err != nil {
+		return nil, fmt.Errorf("parse k8s deployments json: %w", err)
+	}
+	out := make([]ReconciledWorkload, 0, len(list.Items))
+	for _, item := range list.Items {
+		name := strings.TrimSpace(item.Metadata.Name)
+		ann := item.Metadata.Annotations
+		modelID := strings.TrimSpace(ann[k8sModelAnnot])
+		hostPort, _ := strconv.Atoi(strings.TrimSpace(ann[k8sHostPortAnnot]))
+		inPort, _ := strconv.Atoi(strings.TrimSpace(ann[k8sInPortAnnot]))
+		if name == "" || modelID == "" || hostPort <= 0 || inPort <= 0 {
+			continue
+		}
+		repIdx, _ := strconv.Atoi(strings.TrimSpace(ann[k8sReplicaAnnot]))
+		e.startPortForward(name, DeploySpec{
+			WorkloadName: name,
+			HostPort:     hostPort,
+			InPort:       inPort,
+		})
+		out = append(out, ReconciledWorkload{
+			WorkloadName: name,
+			InstanceID:   name,
+			ModelID:      modelID,
+			Engine:       normalizeEngine(ann[k8sEngineAnnot]),
+			ReplicaIndex: repIdx,
+			HostPort:     hostPort,
+			InPort:       inPort,
+			Runtime:      "k8s",
+		})
+	}
+	return out, nil
+}
 
 // isNodeAbsPath 判断模型目录是否是节点上的绝对路径。
 // 单独判断 "/" 前缀是因为 Agent 的开发/CI 环境可能是 Windows，而 K8s 节点是 Linux。

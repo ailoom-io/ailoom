@@ -95,7 +95,7 @@ type metricsSnapshot struct {
 type MetricsCollector struct {
 	mu       sync.Mutex
 	registry *Registry
-	store    *StateStore
+	store    Store
 	alerts   *AlertManager
 	logger   *logging.Logger
 
@@ -104,7 +104,7 @@ type MetricsCollector struct {
 	overload  map[string]int // nodeID → 连续过载采样次数
 }
 
-func NewMetricsCollector(registry *Registry, store *StateStore, alerts *AlertManager, logger *logging.Logger) *MetricsCollector {
+func NewMetricsCollector(registry *Registry, store Store, alerts *AlertManager, logger *logging.Logger) *MetricsCollector {
 	return &MetricsCollector{
 		registry: registry,
 		store:    store,

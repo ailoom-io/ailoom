@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -43,14 +42,14 @@ type Alert struct {
 // AlertManager 负责告警的去重、抑制、持久化与可选 Webhook 外发通知。
 type AlertManager struct {
 	mu             sync.Mutex
-	store          *StateStore
+	store          Store
 	logger         *logging.Logger
 	defaultWebhook string
 	httpClient     *http.Client
 	alerts         []Alert // 新告警在前，最多 alertHistoryLimit 条
 }
 
-func NewAlertManager(store *StateStore, logger *logging.Logger, defaultWebhook ...string) *AlertManager {
+func NewAlertManager(store Store, logger *logging.Logger, defaultWebhook ...string) *AlertManager {
 	loaded := store.ListAlerts()
 	if loaded == nil {
 		loaded = []Alert{}
@@ -286,9 +285,8 @@ func (s *Server) handleAlertWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		rawURL := strings.TrimSpace(req.URL)
 		if rawURL != "" {
-			u, err := url.Parse(rawURL)
-			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "webhook url must start with http:// or https://"})
+			if err := validateOutboundURL(rawURL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}

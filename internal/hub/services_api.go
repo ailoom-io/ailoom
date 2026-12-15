@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,10 +8,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"time"
-
-	ailoomv1 "github.com/ailoom-io/ailoom/gen/go/ailoom/v1"
-	"github.com/ailoom-io/ailoom/internal/config"
 )
 
 // serviceWithHealth 在列表响应中附带由底层目标实时聚合的健康状态（零额外推理探针开销）。
@@ -37,15 +32,15 @@ func (s *Server) isTargetAvailable(svcName string, t ServiceTarget) bool {
 		return len(s.registry.FindCandidates(targetModel, s.routeOptions(targetModel))) > 0
 	case "deployment":
 		return len(s.deploymentCandidates(t.TargetID, targetModel)) > 0
-	case "endpoint":
-		ep, ok := s.findEndpointByIDOrName(t.TargetID)
-		return ok && ep.Status == "online"
-	case "upstream":
-		if _, ok := s.findUpstreamByName(t.TargetID); ok {
+	case "upstream", "endpoint":
+		ep, ok := s.store.GetEndpoint(t.TargetID)
+		if !ok {
+			return false
+		}
+		if ep.Kind == UpstreamKindCloudAPI && !ep.HealthCheck {
 			return true
 		}
-		ep, ok := s.findEndpointByIDOrName(t.TargetID)
-		return ok && ep.Status == "online"
+		return ep.Status == "online"
 	default:
 		return false
 	}
@@ -142,10 +137,12 @@ func (s *Server) handleAdminServices(w http.ResponseWriter, r *http.Request) {
 			t.TargetID = strings.TrimSpace(t.TargetID)
 			t.TargetModel = strings.TrimSpace(t.TargetModel)
 			switch t.Type {
-			case "node", "deployment", "upstream", "endpoint":
+			case "node", "deployment", "upstream":
+			case "endpoint":
+				t.Type = "upstream" // 归一化旧类型到统一外部上游
 			default:
 				writeJSON(w, http.StatusBadRequest, map[string]string{
-					"error": fmt.Sprintf("unsupported target type %q (node|deployment|upstream|endpoint)", t.Type),
+					"error": fmt.Sprintf("unsupported target type %q (node|deployment|upstream)", t.Type),
 				})
 				return
 			}
@@ -266,7 +263,7 @@ func weightedTargetOrder(group []ServiceTarget) []ServiceTarget {
 	return out
 }
 
-// forwardUnifiedService 按统一服务配置的目标顺序依次尝试转发，支持跨节点/部署/外部端点/第三方上游自动容错。
+// forwardUnifiedService 按统一服务配置的目标顺序依次尝试转发，复用统一的 HTTP 上游与节点隧道转发器。
 func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, svc UnifiedService, body []byte) {
 	ordered := orderedServiceTargets(svc.Targets)
 	var lastErr string
@@ -280,32 +277,14 @@ func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, s
 		w.Header().Set("X-AILoom-Service", svc.Name)
 
 		switch t.Type {
-		case "upstream":
-			if up, ok := s.findUpstreamByName(t.TargetID); ok {
-				if err := s.forwardUpstreamTry(w, r, up, targetModel, reqBody); err != nil {
-					lastErr = fmt.Sprintf("upstream %s: %v", up.Name, err)
-					continue
-				}
-				return
-			}
-			if ep, ok := s.findEndpointByIDOrName(t.TargetID); ok && ep.Status != "offline" {
-				if err := s.forwardEndpoint(w, r, ep, targetModel, reqBody); err != nil {
-					lastErr = fmt.Sprintf("endpoint %s: %v", ep.Name, err)
-					continue
-				}
-				return
-			}
-			lastErr = fmt.Sprintf("upstream %q unavailable", t.TargetID)
-			continue
-
-		case "endpoint":
-			ep, ok := s.findEndpointByIDOrName(t.TargetID)
-			if !ok || ep.Status == "offline" {
-				lastErr = fmt.Sprintf("endpoint %q unavailable", t.TargetID)
+		case "upstream", "endpoint":
+			ep, ok := s.store.GetEndpoint(t.TargetID)
+			if !ok || (ep.HealthCheck && ep.Status == "offline") {
+				lastErr = fmt.Sprintf("upstream %q unavailable", t.TargetID)
 				continue
 			}
-			if err := s.forwardEndpoint(w, r, ep, targetModel, reqBody); err != nil {
-				lastErr = fmt.Sprintf("endpoint %s: %v", ep.Name, err)
+			if err := s.forwardHTTPUpstream(w, r, ep, targetModel, reqBody, true); err != nil {
+				lastErr = fmt.Sprintf("upstream %s: %v", ep.Name, err)
 				continue
 			}
 			return
@@ -316,7 +295,7 @@ func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, s
 				lastErr = fmt.Sprintf("deployment %q has no online replicas", t.TargetID)
 				continue
 			}
-			written, errMsg := s.tryNodeCandidates(w, r, targetModel, reqBody, cands)
+			written, errMsg := s.forwardNodeCandidates(w, r, targetModel, reqBody, cands)
 			if written {
 				return
 			}
@@ -335,7 +314,7 @@ func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, s
 				lastErr = fmt.Sprintf("no online compute node for %q", targetModel)
 				continue
 			}
-			written, errMsg := s.tryNodeCandidates(w, r, targetModel, reqBody, cands)
+			written, errMsg := s.forwardNodeCandidates(w, r, targetModel, reqBody, cands)
 			if written {
 				return
 			}
@@ -348,25 +327,8 @@ func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, s
 	})
 }
 
-func (s *Server) findUpstreamByName(name string) (config.UpstreamConfig, bool) {
-	for _, u := range s.upstreams.List() {
-		if u.Name == name {
-			return u, true
-		}
-	}
-	return config.UpstreamConfig{}, false
-}
-
-func (s *Server) findEndpointByIDOrName(idOrName string) (ExternalEndpoint, bool) {
-	for _, ep := range s.store.ListEndpoints() {
-		if ep.ID == idOrName || ep.Name == idOrName {
-			return ep, true
-		}
-	}
-	return ExternalEndpoint{}, false
-}
-
 func (s *Server) deploymentCandidates(depIDOrName, modelID string) []Candidate {
+	_ = modelID
 	for _, d := range s.store.ListDeployments() {
 		if d.ID != depIDOrName && d.Name != depIDOrName {
 			continue
@@ -391,167 +353,4 @@ func (s *Server) deploymentCandidates(depIDOrName, modelID string) []Candidate {
 		return cands
 	}
 	return nil
-}
-
-// forwardUpstreamTry 转发到第三方 OpenAI 上游；未写出响应字节前的连接错误或 5xx 返回 error 以便继续兜底。
-func (s *Server) forwardUpstreamTry(w http.ResponseWriter, r *http.Request, up config.UpstreamConfig, model string, body []byte) error {
-	targetURL := strings.TrimRight(up.BaseURL, "/") + r.URL.Path
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
-	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if accept := r.Header.Get("Accept"); accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if up.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+up.APIKey)
-	}
-
-	start := time.Now()
-	resp, err := s.endpointClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
-		s.metrics.RecordLatency(model, "upstream:"+up.Name, time.Since(start).Milliseconds(), false)
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	w.Header().Set("X-AILoom-Upstream", up.Name)
-	w.WriteHeader(resp.StatusCode)
-
-	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, 4096)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				break
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if readErr != nil {
-			break
-		}
-	}
-	s.metrics.RecordLatency(model, "upstream:"+up.Name, time.Since(start).Milliseconds(), true)
-	s.logger.Infof("routing service model=%s → upstream=%s status=%d", model, up.Name, resp.StatusCode)
-	return nil
-}
-
-// tryNodeCandidates 按候选列表尝试节点推理；written=true 表示已写出响应字节（或客户端取消）。
-func (s *Server) tryNodeCandidates(w http.ResponseWriter, r *http.Request, model string, body []byte, candidates []Candidate) (written bool, lastErr string) {
-	fwdHeaders := map[string]string{
-		"Content-Type": r.Header.Get("Content-Type"),
-		"Accept":       r.Header.Get("Accept"),
-	}
-	breaker := time.Duration(s.cfg.CircuitBreakerSec) * time.Second
-
-candidateLoop:
-	for _, cand := range candidates {
-		sess := cand.Session
-		nodeID := cand.NodeID
-		if !sess.HasInferenceStream() {
-			continue
-		}
-		metricTarget := "node:" + nodeID
-		attemptStart := time.Now()
-		reqID, respCh, err := sess.StartInference(&ailoomv1.InferenceStart{
-			ModelId:      model,
-			InstanceId:   cand.InstanceID,
-			EndpointPath: r.URL.Path,
-			Headers:      fwdHeaders,
-			InitialBody:  body,
-		})
-		if err != nil {
-			lastErr = fmt.Sprintf("node %s instance %s: %v", nodeID, instanceLabel(cand.InstanceID), err)
-			s.registry.MarkModelFailure(nodeID, cand.InstanceID, model, breaker)
-			s.metrics.RecordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-			continue
-		}
-		s.logger.Infof("routing model=%s → node=%s instance=%s active=%d",
-			model, nodeID, instanceLabel(cand.InstanceID), sess.ActiveInferences())
-
-		flusher, _ := w.(http.Flusher)
-		headerWritten := false
-
-		for {
-			select {
-			case <-r.Context().Done():
-				sess.CancelInference(reqID, "client disconnected")
-				return true, ""
-			case frame, open := <-respCh:
-				if !open {
-					if !headerWritten {
-						lastErr = fmt.Sprintf("node %s instance %s disconnected", nodeID, instanceLabel(cand.InstanceID))
-						s.registry.MarkModelFailure(nodeID, cand.InstanceID, model, breaker)
-						s.metrics.RecordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-						continue candidateLoop
-					}
-					s.metrics.RecordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-					return true, ""
-				}
-				switch p := frame.GetPayload().(type) {
-				case *ailoomv1.InferenceAgentFrame_Header:
-					code := int(p.Header.GetStatusCode())
-					if code <= 0 {
-						code = http.StatusOK
-					}
-					if !headerWritten && code >= 500 {
-						sess.CancelInference(reqID, fmt.Sprintf("backend returned HTTP %d", code))
-						lastErr = fmt.Sprintf("node %s instance %s returned HTTP %d", nodeID, instanceLabel(cand.InstanceID), code)
-						s.registry.MarkModelFailure(nodeID, cand.InstanceID, model, breaker)
-						s.metrics.RecordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-						continue candidateLoop
-					}
-					for k, v := range p.Header.GetHeaders() {
-						w.Header().Set(k, v)
-					}
-					w.Header().Set("X-AILoom-Node-ID", nodeID)
-					if cand.InstanceID != "" {
-						w.Header().Set("X-AILoom-Instance-ID", cand.InstanceID)
-					}
-					w.WriteHeader(code)
-					headerWritten = true
-					if flusher != nil {
-						flusher.Flush()
-					}
-				case *ailoomv1.InferenceAgentFrame_OutputChunk:
-					if !headerWritten {
-						w.Header().Set("X-AILoom-Node-ID", nodeID)
-						if cand.InstanceID != "" {
-							w.Header().Set("X-AILoom-Instance-ID", cand.InstanceID)
-						}
-						w.WriteHeader(http.StatusOK)
-						headerWritten = true
-					}
-					_, _ = w.Write(p.OutputChunk)
-					if flusher != nil {
-						flusher.Flush()
-					}
-				case *ailoomv1.InferenceAgentFrame_End:
-					endErr := p.End.GetErrorMessage()
-					if endErr != "" && !headerWritten {
-						lastErr = fmt.Sprintf("node %s instance %s: %s", nodeID, instanceLabel(cand.InstanceID), endErr)
-						s.registry.MarkModelFailure(nodeID, cand.InstanceID, model, breaker)
-						s.metrics.RecordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-						continue candidateLoop
-					}
-					s.metrics.RecordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), endErr == "")
-					return true, ""
-				}
-			}
-		}
-	}
-	return false, lastErr
 }

@@ -83,12 +83,25 @@ type DeploySpec struct {
 	ModelRoot    string
 }
 
+// ReconciledWorkload 表示 Agent 重启对账时从本机 Docker 或 K8s 发现的存活受管工作负载。
+type ReconciledWorkload struct {
+	WorkloadName string
+	InstanceID   string
+	ModelID      string
+	Engine       string
+	ReplicaIndex int
+	HostPort     int
+	InPort       int
+	Runtime      string
+}
+
 // DeployExecutor 抽象副本落地方式：本机 Docker 容器或 K8s 工作负载。
 type DeployExecutor interface {
 	Kind() string
 	Available(ctx context.Context) bool
 	Deploy(ctx context.Context, spec DeploySpec) (instanceID string, err error)
 	Remove(ctx context.Context, spec DeploySpec) error
+	Reconcile(ctx context.Context) ([]ReconciledWorkload, error)
 }
 
 // Deployer 负责「部署策略」：选卡、校验权重、分配端口、生成工作负载名，再交给执行器落地。
@@ -110,7 +123,7 @@ func NewDeployer(nodeID string, dockerCFG config.DockerConfig, k8sCFG config.K8s
 		k8sCFG:    k8sCFG,
 		gpuAllow:  gpuAllow,
 		logger:    logger,
-		docker:    newDockerExecutor(dockerCFG, root, logger),
+		docker:    newDockerExecutor(nodeID, dockerCFG, root, logger),
 		k8s:       newK8sExecutor(nodeID, k8sCFG, root, logger),
 	}
 }
@@ -187,6 +200,28 @@ func (d *Deployer) Deploy(ctx context.Context, modelID, sourceURL, engine, wantS
 		return DeployOutcome{Runtime: exec.Kind(), Err: err}
 	}
 	return DeployOutcome{Runtime: exec.Kind(), InstanceID: instanceID, AssignedGPUs: len(selected), Port: hostPort}
+}
+
+// Reconcile 在 Agent 启动时扫描本机已开启执行器中存活的受管工作负载，供推理代理恢复路由表。
+func (d *Deployer) Reconcile(ctx context.Context) []ReconciledWorkload {
+	var all []ReconciledWorkload
+	if d.k8sCFG.Enabled && d.k8s.Available(ctx) {
+		items, err := d.k8s.Reconcile(ctx)
+		if err != nil {
+			d.logger.Warnf("k8s workload reconcile warning: %v", err)
+		} else {
+			all = append(all, items...)
+		}
+	}
+	if d.dockerCFG.Enabled && d.docker.Available(ctx) {
+		items, err := d.docker.Reconcile(ctx)
+		if err != nil {
+			d.logger.Warnf("docker workload reconcile warning: %v", err)
+		} else {
+			all = append(all, items...)
+		}
+	}
+	return all
 }
 
 // Close 释放执行器持有的后台资源（如 K8s port-forward）。

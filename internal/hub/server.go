@@ -132,8 +132,7 @@ type Server struct {
 	cfg          *config.HubConfig
 	creds        credentials.TransportCredentials
 	registry     *Registry
-	upstreams    *upstreamRouter
-	store        *StateStore
+	store        Store
 	logger       *logging.Logger
 	limiter      *rateLimiter
 	loginLimiter *rateLimiter
@@ -157,10 +156,11 @@ type Server struct {
 	extMu      sync.RWMutex
 	webModules []extension.WebModule
 
-	addrMu    sync.RWMutex
-	grpcAddr  string
-	httpAddr  string
-	adminAddr string
+	addrMu          sync.RWMutex
+	grpcAddr        string
+	httpAddr        string
+	adminAddr       string
+	downloadSignKey []byte
 }
 
 func New(cfg *config.HubConfig) (*Server, error) {
@@ -198,20 +198,20 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	registry := NewRegistry()
 	alerts := NewAlertManager(store, logger, cfg.AlertWebhookURL)
 	s := &Server{
-		cfg:            cfg,
-		creds:          creds,
-		registry:       registry,
-		upstreams:      newUpstreamRouter(store.ListUpstreams()),
-		store:          store,
-		logger:         logger,
-		limiter:        newRateLimiter(),
-		loginLimiter:   newRateLimiter(),
-		alerts:         alerts,
-		metrics:        NewMetricsCollector(registry, store, alerts, logger),
-		endpointClient: &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
-		adminSessions:  make(map[string]adminSession),
-		mux:            mux,
-		adminMux:       adminMux,
+		cfg:             cfg,
+		creds:           creds,
+		registry:        registry,
+		store:           store,
+		logger:          logger,
+		limiter:         newRateLimiter(),
+		loginLimiter:    newRateLimiter(),
+		alerts:          alerts,
+		metrics:         NewMetricsCollector(registry, store, alerts, logger),
+		endpointClient:  &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
+		adminSessions:   make(map[string]adminSession),
+		mux:             mux,
+		adminMux:        adminMux,
+		downloadSignKey: newDownloadSignKey(),
 	}
 
 	grpcOpts := []grpc.ServerOption{
@@ -235,6 +235,10 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	mux.HandleFunc("/v1/completions", s.handleChatCompletions)
 	mux.HandleFunc("/v1/embeddings", s.handleChatCompletions)
 	mux.HandleFunc("/v1/rerank", s.handleChatCompletions)
+	if splitAdmin {
+		// 允许节点通过数据面端口凭短期 HMAC 签名下载已上传模型权重，无需暴露整个管理面。
+		mux.HandleFunc("/api/v1/models/download", s.handleDownloadModel)
+	}
 
 	// 控制面路由（Web 管理台、Prometheus /metrics 与 /api/v1/*）：
 	// 未配置 admin_listen_addr 时复用同一端口；配置后独立到 admin_listen_addr 实现内外网物理隔离。
@@ -269,8 +273,10 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	return s, nil
 }
 
-// authMiddleware enforces Bearer / X-API-Key / Admin session authentication on
-// /api/* and /v1/* whenever auth is configured.
+// authMiddleware enforces two-tier authentication whenever auth is enabled:
+//   - Control plane (/api/* and /metrics): admin session or static root auth.api_keys ONLY
+//     (except HMAC-signed GET /api/v1/models/download used by Agents).
+//   - Data plane (/v1/*): dynamic sk-ailoom-* API keys, static root auth.api_keys, or admin session.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.isAuthEnabled() {
@@ -282,15 +288,36 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		protected := strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/v1/")
-		if !protected {
+		if path == "/api/v1/models/download" && s.verifySignedDownload(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		isControlPath := strings.HasPrefix(path, "/api/") || path == "/metrics"
+		isDataPath := strings.HasPrefix(path, "/v1/")
+		if !isControlPath && !isDataPath {
 			next.ServeHTTP(w, r)
 			return
 		}
 		token := extractAPIKey(r)
-		if !s.isValidCredential(token) {
+		if isControlPath {
+			if !s.isAdminCredential(token) {
+				if s.isDynamicAPIKey(token) {
+					writeJSON(w, http.StatusForbidden, map[string]string{
+						"error": "forbidden: inference API keys cannot access management or metrics endpoints",
+					})
+					return
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer realm="ailoom-hub"`)
+				writeJSON(w, http.StatusUnauthorized, map[string]string{
+					"error": "unauthorized: admin session or root API key required",
+				})
+				return
+			}
+		} else if !s.isInferenceCredential(token) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ailoom-hub"`)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: valid API key or admin session required"})
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"error": "unauthorized: valid API key or admin session required",
+			})
 			return
 		}
 		// 首次登录未修改默认密码前，禁止访问除改密/登出/状态之外的管理面与推理接口。
@@ -305,8 +332,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				}
 			}
 		}
-		// 仅对通过管理面签发的 Key 生效 QPS 限制、服务作用域注入与调用统计；配置文件内置 Key 与管理员会话不限流。
-		// 桶 key 用记录 ID 而不是明文 secret，避免内存长期持有密钥。
+		// 仅对通过管理面签发的推理 Key 生效 QPS 限制、服务作用域注入与调用统计。
 		if rec, ok := s.store.FindAPIKeyByHash(HashAPIKey(token)); ok {
 			if rec.QPSLimit > 0 && !s.limiter.Allow(rec.ID, rec.QPSLimit) {
 				w.Header().Set("Retry-After", "1")
@@ -351,7 +377,7 @@ func (s *Server) lookupAdminSession(token string) (adminSession, bool) {
 	return sess, true
 }
 
-func (s *Server) isValidCredential(candidate string) bool {
+func (s *Server) isStaticRootAPIKey(candidate string) bool {
 	if candidate == "" {
 		return false
 	}
@@ -360,20 +386,38 @@ func (s *Server) isValidCredential(candidate string) bool {
 			return true
 		}
 	}
-	// 动态签发的 Key 只存哈希，按 sha256 查表。
-	if _, ok := s.store.FindAPIKeyByHash(HashAPIKey(candidate)); ok {
-		return true
-	}
-	if _, ok := s.lookupAdminSession(candidate); ok {
-		return true
-	}
 	return false
+}
+
+func (s *Server) isDynamicAPIKey(candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	_, ok := s.store.FindAPIKeyByHash(HashAPIKey(candidate))
+	return ok
+}
+
+// isAdminCredential 判断凭证是否具备控制面（管理接口与 /metrics）访问权限。
+func (s *Server) isAdminCredential(candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	if s.isStaticRootAPIKey(candidate) {
+		return true
+	}
+	_, ok := s.lookupAdminSession(candidate)
+	return ok
+}
+
+// isInferenceCredential 判断凭证是否具备数据面（/v1/* 推理网关）访问权限。
+func (s *Server) isInferenceCredential(candidate string) bool {
+	return s.isAdminCredential(candidate) || s.isDynamicAPIKey(candidate)
 }
 
 // seedInitialAdmin 在状态库尚无用户时初始化管理员账号：
 // 1. 若配置了 admin_username/admin_password，导入并仅对弱默认密码要求首次改密；
 // 2. 否则当开启持久化 state_file 时，自动生成默认 admin / admin123 并强制首次改密。
-func seedInitialAdmin(store *StateStore, cfg *config.HubConfig, logger *logging.Logger) error {
+func seedInitialAdmin(store Store, cfg *config.HubConfig, logger *logging.Logger) error {
 	if len(store.ListUsers()) > 0 {
 		return nil
 	}
@@ -580,7 +624,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	nodes := s.registry.List()
-	totalModels := s.upstreams.ModelCount()
+	totalModels := 0
 	totalGPUs := 0
 	for _, n := range nodes {
 		for _, m := range n.Models {
@@ -588,28 +632,39 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		}
 		totalGPUs += len(n.GPUs)
 	}
-	endpoints := s.store.ListEndpoints()
+	allUpstreams := s.store.ListAllUpstreams()
+	cloudCount := 0
+	endpointsTotal := 0
 	endpointsOnline := 0
-	for _, ep := range endpoints {
+	for _, ep := range allUpstreams {
+		if ep.Kind == UpstreamKindCloudAPI {
+			cloudCount++
+			if !ep.HealthCheck || ep.Status == "online" {
+				totalModels += len(ep.Models)
+			}
+			continue
+		}
+		endpointsTotal++
 		if ep.Status == "online" {
 			endpointsOnline++
 			totalModels += len(ep.Models)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":            Version,
-		"security_protocol":  s.creds.Info().SecurityProtocol,
-		"http_auth_enabled":  s.isAuthEnabled(),
-		"grpc_addr":          s.GRPCAddr(),
-		"http_addr":          s.HTTPAddr(),
-		"online_nodes":       len(nodes),
-		"available_models":   totalModels,
-		"registered_models":  len(s.store.ListModels()),
-		"deployments_count":  len(s.store.ListDeployments()),
-		"upstreams_count":    len(s.upstreams.List()),
-		"endpoints_count":    len(endpoints),
-		"endpoints_online":   endpointsOnline,
-		"total_accelerators": totalGPUs,
+		"version":                 Version,
+		"security_protocol":       s.creds.Info().SecurityProtocol,
+		"http_auth_enabled":       s.isAuthEnabled(),
+		"grpc_addr":               s.GRPCAddr(),
+		"http_addr":               s.HTTPAddr(),
+		"online_nodes":            len(nodes),
+		"available_models":        totalModels,
+		"registered_models":       len(s.store.ListModels()),
+		"deployments_count":       len(s.store.ListDeployments()),
+		"upstreams_count":         cloudCount,
+		"endpoints_count":         endpointsTotal,
+		"endpoints_online":        endpointsOnline,
+		"unified_upstreams_count": len(allUpstreams),
+		"total_accelerators":      totalGPUs,
 	})
 }
 
@@ -720,16 +775,20 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	for _, up := range s.upstreams.List() {
-		for _, m := range up.Models {
-			models = append(models, modelEntry{
-				ID:      m,
-				Object:  "model",
-				OwnedBy: "upstream:" + up.Name,
-			})
+	for _, ep := range s.store.ListAllUpstreams() {
+		if ep.Kind == UpstreamKindCloudAPI {
+			if ep.HealthCheck && ep.Status != "online" {
+				continue
+			}
+			for _, m := range ep.Models {
+				models = append(models, modelEntry{
+					ID:      m,
+					Object:  "model",
+					OwnedBy: "upstream:" + ep.Name,
+				})
+			}
+			continue
 		}
-	}
-	for _, ep := range s.store.ListEndpoints() {
 		if ep.Status != "online" {
 			continue
 		}
@@ -754,205 +813,6 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		"object": "list",
 		"data":   models,
 	})
-}
-
-// handleChatCompletions routes OpenAI-compatible chat completion requests to a
-// configured third-party upstream or to the best available edge node, retrying
-// the next candidate when a node fails before any response bytes are written.
-func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
-		return
-	}
-
-	var envelope struct {
-		Model string `json:"model"`
-	}
-	_ = json.Unmarshal(body, &envelope)
-
-	// 若该 API Key 绑定了允许访问的 Services 白名单，越权调用直接拒绝。
-	if rec, ok := apiKeyFromContext(r.Context()); ok && !isServiceAllowed(rec, envelope.Model) {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": fmt.Sprintf("API key %q is not authorized for service/model %q", rec.Name, envelope.Model),
-		})
-		return
-	}
-
-	// 1) 强制指定外部端点（运维排障用，优先于其它策略）。
-	if endpointID := r.Header.Get("X-AILoom-Endpoint-ID"); endpointID != "" {
-		ep, ok := s.store.GetEndpoint(endpointID)
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("external endpoint %q not found", endpointID)})
-			return
-		}
-		if ep.Status == "offline" {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": fmt.Sprintf("external endpoint %q is offline", ep.Name)})
-			return
-		}
-		if err := s.forwardEndpoint(w, r, ep, envelope.Model, body); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("external endpoint %q failed: %v", ep.Name, err)})
-		}
-		return
-	}
-
-	// 1.5) 统一对外服务层（逻辑模型路由）：按统一名称路由并改写 model，支持跨来源权重分流与兜底。
-	targetNode := r.Header.Get("X-AILoom-Node-ID")
-	if targetNode == "" && envelope.Model != "" {
-		if svc, ok := s.store.FindServiceByName(envelope.Model); ok && svc.Enabled {
-			s.forwardUnifiedService(w, r, svc, body)
-			return
-		}
-	}
-
-	// 2) 第三方 API 上游命中优先于节点路由（保持既有行为）。
-	if targetNode == "" {
-		if upCfg, ok := s.upstreams.Match(envelope.Model); ok {
-			s.upstreams.Forward(w, r, upCfg, body)
-			return
-		}
-	}
-
-	// 3) 节点候选；4) 节点为空时回退到「无 Agent 的外部端点」。
-	var candidates []Candidate
-	if targetNode != "" {
-		if sess, ok := s.registry.Get(targetNode); ok && sess.HasInferenceStream() {
-			candidates = []Candidate{{NodeID: targetNode, Session: sess}}
-		}
-	} else {
-		candidates = s.registry.FindCandidates(envelope.Model, s.routeOptions(envelope.Model))
-	}
-	if len(candidates) == 0 {
-		if s.forwardToEndpointCandidates(w, r, envelope.Model, body) {
-			return
-		}
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no online inference node or external endpoint available"})
-		return
-	}
-
-	fwdHeaders := map[string]string{
-		"Content-Type": r.Header.Get("Content-Type"),
-		"Accept":       r.Header.Get("Accept"),
-	}
-	breaker := time.Duration(s.cfg.CircuitBreakerSec) * time.Second
-	var lastErr string
-
-candidateLoop:
-	for _, cand := range candidates {
-		sess := cand.Session
-		nodeID := cand.NodeID
-		if !sess.HasInferenceStream() {
-			continue
-		}
-		metricTarget := "node:" + nodeID
-
-		attemptStart := time.Now()
-		reqID, respCh, err := sess.StartInference(&ailoomv1.InferenceStart{
-			ModelId:      envelope.Model,
-			InstanceId:   cand.InstanceID,
-			EndpointPath: r.URL.Path,
-			Headers:      fwdHeaders,
-			InitialBody:  body,
-		})
-		if err != nil {
-			lastErr = fmt.Sprintf("node %s instance %s: %v", nodeID, instanceLabel(cand.InstanceID), err)
-			s.registry.MarkModelFailure(nodeID, cand.InstanceID, envelope.Model, breaker)
-			s.metrics.RecordLatency(envelope.Model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-			continue
-		}
-		s.logger.Infof("routing model=%s → node=%s instance=%s active=%d",
-			envelope.Model, nodeID, instanceLabel(cand.InstanceID), sess.ActiveInferences())
-
-		flusher, _ := w.(http.Flusher)
-		headerWritten := false
-
-		for {
-			select {
-			case <-r.Context().Done():
-				sess.CancelInference(reqID, "client disconnected")
-				return
-			case frame, open := <-respCh:
-				if !open {
-					if !headerWritten {
-						lastErr = fmt.Sprintf("node %s instance %s disconnected", nodeID, instanceLabel(cand.InstanceID))
-						s.registry.MarkModelFailure(nodeID, cand.InstanceID, envelope.Model, breaker)
-						s.metrics.RecordLatency(envelope.Model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-						continue candidateLoop
-					}
-					s.metrics.RecordLatency(envelope.Model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-					return
-				}
-				switch p := frame.GetPayload().(type) {
-				case *ailoomv1.InferenceAgentFrame_Header:
-					code := int(p.Header.GetStatusCode())
-					if code <= 0 {
-						code = http.StatusOK
-					}
-					if !headerWritten && code >= 500 {
-						sess.CancelInference(reqID, fmt.Sprintf("backend returned HTTP %d", code))
-						lastErr = fmt.Sprintf("node %s instance %s returned HTTP %d", nodeID, instanceLabel(cand.InstanceID), code)
-						s.registry.MarkModelFailure(nodeID, cand.InstanceID, envelope.Model, breaker)
-						s.metrics.RecordLatency(envelope.Model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-						continue candidateLoop
-					}
-					for k, v := range p.Header.GetHeaders() {
-						w.Header().Set(k, v)
-					}
-					w.Header().Set("X-AILoom-Node-ID", nodeID)
-					if cand.InstanceID != "" {
-						w.Header().Set("X-AILoom-Instance-ID", cand.InstanceID)
-					}
-					w.WriteHeader(code)
-					headerWritten = true
-					if flusher != nil {
-						flusher.Flush()
-					}
-				case *ailoomv1.InferenceAgentFrame_OutputChunk:
-					if !headerWritten {
-						w.Header().Set("X-AILoom-Node-ID", nodeID)
-						if cand.InstanceID != "" {
-							w.Header().Set("X-AILoom-Instance-ID", cand.InstanceID)
-						}
-						w.WriteHeader(http.StatusOK)
-						headerWritten = true
-					}
-					_, _ = w.Write(p.OutputChunk)
-					if flusher != nil {
-						flusher.Flush()
-					}
-				case *ailoomv1.InferenceAgentFrame_End:
-					endErr := p.End.GetErrorMessage()
-					if endErr != "" && !headerWritten {
-						lastErr = fmt.Sprintf("node %s instance %s: %s", nodeID, instanceLabel(cand.InstanceID), endErr)
-						s.registry.MarkModelFailure(nodeID, cand.InstanceID, envelope.Model, breaker)
-						s.metrics.RecordLatency(envelope.Model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
-						continue candidateLoop
-					}
-					s.metrics.RecordLatency(envelope.Model, metricTarget, time.Since(attemptStart).Milliseconds(), endErr == "")
-					return
-				}
-			}
-		}
-	}
-
-	// 所有节点都失败时，再回退到外部端点；仍不可用才报错。
-	if s.forwardToEndpointCandidates(w, r, envelope.Model, body) {
-		return
-	}
-	writeJSON(w, http.StatusBadGateway, map[string]string{"error": "all inference nodes failed: " + lastErr})
-}
-
-// instanceLabel 用于日志与错误信息：未指定实例时标注 auto（由 Agent 自选）。
-func instanceLabel(instanceID string) string {
-	if instanceID == "" {
-		return "auto"
-	}
-	return instanceID
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, v any) {

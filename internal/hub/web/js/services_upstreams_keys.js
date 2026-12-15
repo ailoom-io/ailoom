@@ -1,0 +1,540 @@
+import { $, badge } from "./dom.js";
+import { apiFetch } from "./api.js";
+import { state, slicePage, triggerRefresh } from "./state.js";
+
+export function renderServices(services) {
+  const box = $("services-list");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!services.length) {
+    box.innerHTML = '<div class="empty-state">No unified services yet. Click "+ New Service" to map one unified name across nodes, deployments, or upstreams.</div>';
+    if ($("services-pager")) $("services-pager").innerHTML = "";
+    return;
+  }
+  slicePage("services", services, "services-pager", () => renderServices(state.services)).forEach((svc) => {
+    const row = document.createElement("div");
+    row.className = "item-row";
+    const left = document.createElement("div");
+    const titleRow = document.createElement("div");
+    titleRow.className = "badge-row";
+    const title = document.createElement("strong");
+    title.textContent = svc.name;
+    titleRow.appendChild(title);
+    const h = svc.health || (svc.enabled ? "healthy" : "disabled");
+    const hCls =
+      h === "healthy" ? "badge-green" : h === "degraded" ? "badge-amber" : h === "unavailable" ? "badge-red" : "badge-neutral";
+    titleRow.appendChild(badge(h, hCls));
+    const avail = typeof svc.available_targets === "number" ? svc.available_targets : (svc.targets || []).length;
+    const total = typeof svc.total_targets === "number" ? svc.total_targets : (svc.targets || []).length;
+    titleRow.appendChild(badge(`${avail}/${total} targets ready`, "badge-blue"));
+
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    const routes = (svc.targets || [])
+      .map((t) => `[P${t.priority}/W${t.weight}] ${t.type}:${t.target_id || "auto"}${t.target_model ? " → " + t.target_model : ""}`)
+      .join(" | ");
+    meta.textContent = (svc.description ? svc.description + " · " : "") + routes;
+    left.appendChild(titleRow);
+    left.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "action-row";
+    const editBtn = document.createElement("button");
+    editBtn.className = "btn btn-secondary";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => openSvcModal(svc));
+    actions.appendChild(editBtn);
+
+    const del = document.createElement("button");
+    del.className = "btn btn-danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
+      await apiFetch(`/api/v1/services?id=${encodeURIComponent(svc.id)}`, { method: "DELETE" });
+      triggerRefresh();
+    });
+    actions.appendChild(del);
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    box.appendChild(row);
+  });
+}
+
+export function renderUnifiedUpstreams(items) {
+  const box = $("upstreams-list");
+  if (!box) return;
+  box.innerHTML = "";
+  const list = items || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state">No external upstreams configured. Click "+ Add Upstream" to add a Cloud API or Self-Hosted endpoint.</div>';
+    if ($("upstreams-pager")) $("upstreams-pager").innerHTML = "";
+    return;
+  }
+  slicePage("upstreams", list, "upstreams-pager", () => renderUnifiedUpstreams(state.upstreams)).forEach((item) => {
+    const isCloud = item.kind === "cloud_api";
+    const row = document.createElement("div");
+    row.className = "item-row";
+    const left = document.createElement("div");
+    const titleRow = document.createElement("div");
+    titleRow.className = "badge-row";
+    const title = document.createElement("strong");
+    title.textContent = item.name;
+    titleRow.appendChild(title);
+    titleRow.appendChild(badge(isCloud ? "Cloud API" : "Self-Hosted", isCloud ? "badge-blue" : "badge-neutral"));
+
+    if (!isCloud || item.health_check) {
+      const statusCls = item.status === "online" ? "badge-green" : item.status === "offline" ? "badge-red" : "badge-amber";
+      titleRow.appendChild(badge(item.status || "unknown", statusCls));
+      if (typeof item.last_latency_ms === "number" && item.last_latency_ms > 0) {
+        titleRow.appendChild(badge(item.last_latency_ms + "ms", "badge-neutral"));
+      }
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    const defaultLabel = isCloud ? "(none)" : "(any)";
+    meta.textContent =
+      `${item.base_url} · models: ${(item.models || []).join(", ") || defaultLabel}` +
+      (item.last_check_at ? ` · checked ${item.last_check_at}` : "");
+    left.appendChild(titleRow);
+    left.appendChild(meta);
+    if (item.last_error) {
+      const err = document.createElement("div");
+      err.className = "item-meta";
+      err.textContent = "error: " + item.last_error;
+      left.appendChild(err);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "action-row";
+    const editBtn = document.createElement("button");
+    editBtn.className = "btn btn-secondary";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => openUpModal(item));
+    actions.appendChild(editBtn);
+
+    const del = document.createElement("button");
+    del.className = "btn btn-danger";
+    del.textContent = "Delete";
+    del.addEventListener("click", async () => {
+      const key = item.id ? `id=${encodeURIComponent(item.id)}` : `name=${encodeURIComponent(item.name)}`;
+      await apiFetch(`/api/v1/upstreams?${key}`, { method: "DELETE" });
+      triggerRefresh();
+    });
+    actions.appendChild(del);
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    box.appendChild(row);
+  });
+}
+
+export function renderAPIKeys(keys) {
+  const box = $("keys-list");
+  box.innerHTML = "";
+  if (!keys.length) {
+    box.innerHTML = '<div class="empty-state">No dynamically issued API keys yet.</div>';
+    if ($("keys-pager")) $("keys-pager").innerHTML = "";
+    return;
+  }
+  slicePage("keys", keys, "keys-pager", () => renderAPIKeys(state.keys)).forEach((k) => {
+    const row = document.createElement("div");
+    row.className = "item-row";
+    const left = document.createElement("div");
+    const titleRow = document.createElement("div");
+    titleRow.className = "badge-row";
+    const title = document.createElement("strong");
+    title.textContent = k.name;
+    titleRow.appendChild(title);
+    titleRow.appendChild(badge(`QPS: ${k.qps_limit}`, "badge-neutral"));
+    const hasScope = k.allowed_services && k.allowed_services.length > 0;
+    titleRow.appendChild(
+      badge(hasScope ? "scope: " + k.allowed_services.join(", ") : "scope: all", hasScope ? "badge-blue" : "badge-green"),
+    );
+
+    const code = document.createElement("code");
+    code.textContent = `${k.key_prefix}…${k.key_last4}`;
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    const reqs = k.request_count || 0;
+    const errs = k.error_count || 0;
+    const toks = k.total_tokens || 0;
+    const lastUsed = k.last_used_at ? k.last_used_at.replace("T", " ") : "never";
+    meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · tokens=${toks} · last_used=${lastUsed} · created ${k.created_at}`;
+    left.appendChild(titleRow);
+    left.appendChild(code);
+    left.appendChild(meta);
+
+    const right = document.createElement("div");
+    right.className = "action-row";
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn btn-danger";
+    delBtn.textContent = "Revoke";
+    delBtn.addEventListener("click", async () => {
+      await apiFetch(`/api/v1/keys?id=${encodeURIComponent(k.id)}`, { method: "DELETE" });
+      triggerRefresh();
+    });
+    right.appendChild(delBtn);
+    row.appendChild(left);
+    row.appendChild(right);
+    box.appendChild(row);
+  });
+}
+
+export function renderCurlSnippet(models) {
+  const key = "<YOUR_API_KEY>";
+  const model = models.length ? models[0].id : "qwen2.5:14b";
+  $("curl-snippet").textContent =
+    `curl -N -X POST ${window.location.origin}/v1/chat/completions \\\n` +
+    `  -H "Authorization: Bearer ${key}" \\\n` +
+    `  -H "Content-Type: application/json" \\\n` +
+    `  -d '{"model":"${model}","stream":true,"messages":[{"role":"user","content":"Hello AILoom"}]}'`;
+}
+
+function populateTargetOptions(row, typeVal, selectedID) {
+  const idSel = row.querySelector(".svc-t-id");
+  const modelInput = row.querySelector(".svc-t-model");
+  idSel.innerHTML = "";
+  const items = [];
+  if (typeVal === "deployment") {
+    state.deployments.forEach((d) => {
+      if (d.status !== "stopped") {
+        items.push({
+          value: d.name,
+          aliases: [d.id, d.name],
+          realType: "deployment",
+          label: `[Deploy] ${d.name} (${d.model_id})`,
+          defaultModel: d.model_id,
+        });
+      }
+    });
+    state.nodes.forEach((n) => {
+      (n.models || []).forEach((inst) => {
+        const list = inst.models && inst.models.length ? inst.models : inst.model_id ? [inst.model_id] : [];
+        list.forEach((mdl) => {
+          items.push({
+            value: n.node_id,
+            aliases: [n.node_id],
+            realType: "node",
+            label: `[Node] ${n.node_id} · ${mdl}${inst.engine ? " (" + inst.engine + ")" : ""}`,
+            defaultModel: mdl,
+          });
+        });
+      });
+    });
+  } else {
+    state.upstreams.forEach((u) => {
+      const tag = u.kind === "cloud_api" ? "[Cloud]" : "[Self-Hosted]";
+      items.push({
+        value: u.id || u.name,
+        aliases: [u.id, u.name].filter(Boolean),
+        realType: "upstream",
+        label: `${tag} ${u.name}`,
+        defaultModel: (u.models && u.models[0]) || "",
+      });
+    });
+  }
+  if (!items.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = typeVal === "deployment" ? "(No deployments or node models)" : "(No upstreams configured)";
+    idSel.appendChild(opt);
+    return;
+  }
+  items.forEach((it) => {
+    const opt = document.createElement("option");
+    opt.value = it.value;
+    opt.textContent = it.label;
+    opt.dataset.realType = it.realType;
+    opt.dataset.defaultModel = it.defaultModel || "";
+    opt.dataset.aliases = (it.aliases || []).join(",");
+    idSel.appendChild(opt);
+  });
+  if (selectedID) {
+    const match = Array.from(idSel.options).find(
+      (opt) => opt.value === selectedID || (opt.dataset.aliases || "").split(",").includes(selectedID),
+    );
+    if (match) idSel.value = match.value;
+  }
+  const chosen = idSel.selectedOptions[0];
+  if (chosen && !modelInput.value.trim() && chosen.dataset.defaultModel) {
+    modelInput.value = chosen.dataset.defaultModel;
+  }
+}
+
+function appendServiceTargetRow(init = {}) {
+  const container = $("svc-targets-container");
+  const row = document.createElement("div");
+  row.className = "svc-target-row";
+  row.innerHTML = `
+    <select class="svc-t-type">
+      <option value="deployment">Deployment / Node</option>
+      <option value="upstream">Upstream</option>
+    </select>
+    <select class="svc-t-id"></select>
+    <input class="svc-t-model" placeholder="Target model rewrite" />
+    <input class="svc-t-prio" type="number" min="1" value="1" title="Priority (1=highest)" />
+    <input class="svc-t-weight" type="number" min="1" max="100" value="100" title="Weight (1-100)" />
+    <button type="button" class="btn btn-ghost btn-xs svc-t-rm">✕</button>
+  `;
+  const typeSel = row.querySelector(".svc-t-type");
+  const idSel = row.querySelector(".svc-t-id");
+  const modelInput = row.querySelector(".svc-t-model");
+  if (init.type === "upstream" || init.type === "deployment") typeSel.value = init.type;
+  if (init.target_model) modelInput.value = init.target_model;
+  if (init.priority) row.querySelector(".svc-t-prio").value = String(init.priority);
+  if (init.weight) row.querySelector(".svc-t-weight").value = String(init.weight);
+
+  populateTargetOptions(row, typeSel.value, init.target_id || "");
+  typeSel.addEventListener("change", () => {
+    modelInput.value = "";
+    populateTargetOptions(row, typeSel.value, "");
+  });
+  idSel.addEventListener("change", () => {
+    const chosen = idSel.selectedOptions[0];
+    if (chosen && chosen.dataset.defaultModel) {
+      modelInput.value = chosen.dataset.defaultModel;
+    }
+  });
+  row.querySelector(".svc-t-rm").addEventListener("click", () => {
+    if (container.children.length > 1) row.remove();
+  });
+  container.appendChild(row);
+}
+
+function openSvcModal(existing) {
+  $("svc-modal-err").textContent = "";
+  state.editingServiceID = existing ? existing.id || "" : "";
+  $("service-modal").querySelector("h3").textContent = existing ? "Edit Unified Service" : "Create Unified Service";
+  $("svc-name").value = existing ? existing.name || "" : "";
+  $("svc-desc").value = existing ? existing.description || "" : "";
+  $("svc-targets-container").innerHTML = "";
+  if (existing && existing.targets && existing.targets.length) {
+    existing.targets.forEach((t) => {
+      const uiType = t.type === "upstream" || t.type === "endpoint" ? "upstream" : "deployment";
+      appendServiceTargetRow({
+        type: uiType,
+        target_id: t.target_id,
+        target_model: t.target_model,
+        priority: t.priority,
+        weight: t.weight,
+      });
+    });
+  } else {
+    const hasLocal =
+      state.deployments.some((d) => d.status !== "stopped") || state.nodes.some((n) => (n.models || []).length > 0);
+    appendServiceTargetRow({ type: hasLocal ? "deployment" : "upstream", priority: 1, weight: 100 });
+  }
+  $("service-modal").classList.remove("hidden");
+  $("svc-name").focus();
+}
+
+function closeSvcModal() {
+  $("service-modal").classList.add("hidden");
+}
+
+function openKeyModal() {
+  $("key-modal-err").textContent = "";
+  const box = $("key-services-list");
+  box.innerHTML = "";
+  if (!state.services.length) {
+    box.innerHTML = '<span class="hint">No unified services yet — key will allow all models.</span>';
+  } else {
+    state.services.forEach((svc) => {
+      const lbl = document.createElement("label");
+      lbl.className = "check-chip";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = svc.name;
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(svc.name));
+      box.appendChild(lbl);
+    });
+  }
+  $("key-modal").classList.remove("hidden");
+  $("key-name").focus();
+}
+
+function closeKeyModal() {
+  $("key-modal").classList.add("hidden");
+}
+
+function openUpModal(existing) {
+  $("up-modal-err").textContent = "";
+  $("up-probe-msg").textContent = "";
+  state.editingUpstreamID = existing ? existing.id || "" : "";
+  $("upstream-modal").querySelector("h3").textContent = existing ? "Edit External Upstream" : "Add External Upstream";
+  if (existing) {
+    $("up-kind").value = existing.kind || "cloud_api";
+    $("up-name").value = existing.name || "";
+    $("up-url").value = existing.base_url || "";
+    $("up-key").value = "";
+    $("up-models").value = (existing.models || []).join(", ");
+  } else {
+    $("up-kind").value = "cloud_api";
+    $("up-name").value = "";
+    $("up-url").value = "";
+    $("up-key").value = "";
+    $("up-models").value = "";
+  }
+  $("upstream-modal").classList.remove("hidden");
+  $("up-name").focus();
+}
+
+function closeUpModal() {
+  $("upstream-modal").classList.add("hidden");
+}
+
+export function initServicesUpstreamsKeysEvents() {
+  $("open-svc-modal-btn").addEventListener("click", () => openSvcModal(null));
+  $("close-svc-modal-btn").addEventListener("click", closeSvcModal);
+  $("cancel-svc-modal-btn").addEventListener("click", closeSvcModal);
+  $("add-svc-target-btn").addEventListener("click", () => appendServiceTargetRow({ type: "upstream", priority: 2, weight: 100 }));
+
+  $("service-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("svc-modal-err").textContent = "";
+    const name = $("svc-name").value.trim();
+    if (!name) {
+      $("svc-modal-err").textContent = "Service name is required";
+      return;
+    }
+    const targets = Array.from($("svc-targets-container").querySelectorAll(".svc-target-row")).map((row) => {
+      const idSel = row.querySelector(".svc-t-id");
+      const chosen = idSel.selectedOptions[0];
+      const realType = (chosen && chosen.dataset.realType) || row.querySelector(".svc-t-type").value;
+      return {
+        type: realType,
+        target_id: idSel.value.trim(),
+        target_model: row.querySelector(".svc-t-model").value.trim(),
+        priority: parseInt(row.querySelector(".svc-t-prio").value, 10) || 1,
+        weight: parseInt(row.querySelector(".svc-t-weight").value, 10) || 100,
+      };
+    });
+    const res = await apiFetch("/api/v1/services", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: state.editingServiceID,
+        name,
+        description: $("svc-desc").value.trim(),
+        enabled: true,
+        targets,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $("svc-modal-err").textContent = data.error || "Failed to save service";
+      return;
+    }
+    closeSvcModal();
+    triggerRefresh();
+  });
+
+  $("open-key-modal-btn").addEventListener("click", openKeyModal);
+  $("close-key-modal-btn").addEventListener("click", closeKeyModal);
+  $("cancel-key-modal-btn").addEventListener("click", closeKeyModal);
+
+  $("key-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("key-modal-err").textContent = "";
+    const name = $("key-name").value.trim() || "app-client";
+    const qps_limit = parseInt($("key-qps").value, 10) || 60;
+    const allowed_services = Array.from($("key-services-list").querySelectorAll("input[type=checkbox]:checked")).map(
+      (cb) => cb.value,
+    );
+    const res = await apiFetch("/api/v1/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, qps_limit, allowed_services }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $("key-modal-err").textContent = data.error || "Failed to issue API key";
+      return;
+    }
+    if (data.secret) {
+      $("new-key-value").textContent = data.secret;
+      $("new-key-box").classList.remove("hidden");
+    }
+    $("key-name").value = "";
+    closeKeyModal();
+    triggerRefresh();
+  });
+
+  $("copy-new-key").addEventListener("click", () => {
+    const value = $("new-key-value").textContent;
+    if (value && navigator.clipboard) navigator.clipboard.writeText(value);
+  });
+
+  $("open-up-modal-btn").addEventListener("click", () => openUpModal(null));
+  $("close-up-modal-btn").addEventListener("click", closeUpModal);
+  $("cancel-up-modal-btn").addEventListener("click", closeUpModal);
+
+  $("test-up-btn").addEventListener("click", async () => {
+    $("up-probe-msg").textContent = "Probing...";
+    const res = await apiFetch("/api/v1/upstreams", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: state.editingUpstreamID,
+        kind: $("up-kind").value,
+        name: $("up-name").value.trim() || "probe",
+        base_url: $("up-url").value.trim(),
+        api_key: $("up-key").value.trim(),
+        protocol: "openai_http",
+        test: true,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $("up-probe-msg").textContent = "Error: " + (data.error || res.status);
+      return;
+    }
+    $("up-probe-msg").textContent =
+      (data.reachable ? "Reachable: " : "Unreachable: ") +
+      (data.message || "") +
+      ((data.models || []).length ? " · models: " + data.models.join(", ") : "");
+  });
+
+  $("upstream-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("up-modal-err").textContent = "";
+    const kind = $("up-kind").value;
+    const name = $("up-name").value.trim();
+    const base_url = $("up-url").value.trim();
+    if (!name || !base_url) {
+      $("up-modal-err").textContent = "Name and Base URL are required";
+      return;
+    }
+    const models = $("up-models").value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await apiFetch("/api/v1/upstreams", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: state.editingUpstreamID,
+        kind,
+        name,
+        base_url,
+        api_key: $("up-key").value.trim(),
+        models,
+        protocol: "openai_http",
+        test: false,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $("up-modal-err").textContent = data.error || "Error: " + res.status;
+      return;
+    }
+    $("up-name").value = "";
+    $("up-url").value = "";
+    $("up-key").value = "";
+    $("up-models").value = "";
+    closeUpModal();
+    triggerRefresh();
+  });
+}

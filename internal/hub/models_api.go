@@ -461,9 +461,9 @@ func (s *Server) handleResolveModelURL(w http.ResponseWriter, r *http.Request) {
 	}
 	meta, downloadURL := parseModelURLMetadata(req.URL)
 
-	// 仅对单文件直链做轻量 HEAD 探测（3s 超时），HF/HF-Mirror 的 X-Linked-Etag 即为 64 位 SHA-256。
+	// 仅对合法且通过 SSRF 元数据校验的单文件直链做轻量 HEAD 探测（3s 超时）。
 	ext := strings.ToLower(filepath.Ext(strings.Split(downloadURL, "?")[0]))
-	if ext == ".gguf" || ext == ".onnx" || ext == ".safetensors" || ext == ".bin" {
+	if validateOutboundURL(downloadURL) == nil && (ext == ".gguf" || ext == ".onnx" || ext == ".safetensors" || ext == ".bin") {
 		probeCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		headReq, err := http.NewRequestWithContext(probeCtx, http.MethodHead, downloadURL, nil)

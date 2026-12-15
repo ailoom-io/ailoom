@@ -38,6 +38,10 @@ type Agent struct {
 	deployer  *Deployer
 	collector telemetry.Collector
 	logger    *logging.Logger
+
+	telMu        sync.Mutex
+	lastTelErr   string
+	telErrStreak int
 }
 
 func New(cfg *config.AgentConfig) (*Agent, error) {
@@ -72,8 +76,9 @@ func New(cfg *config.AgentConfig) (*Agent, error) {
 func (a *Agent) Run(ctx context.Context) error {
 	defer a.deployer.Close()
 	defer a.logger.Close()
+	a.reconcileWorkloads(ctx)
 	a.logger.Infof("starting node_id=%s version=%s hub=%s security=%s backends=%d actions=%d",
-		a.cfg.NodeID, Version, a.cfg.HubAddr, a.creds.Info().SecurityProtocol, len(a.cfg.AIBackends), len(a.executor.Descriptors()))
+		a.cfg.NodeID, Version, a.cfg.HubAddr, a.creds.Info().SecurityProtocol, len(a.proxy.Descriptors()), len(a.executor.Descriptors()))
 
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
@@ -515,14 +520,59 @@ func (a *Agent) buildRegisterRequest() *ailoomv1.RegisterNodeRequest {
 	}
 }
 
+func (a *Agent) reconcileWorkloads(ctx context.Context) {
+	if !a.hasCapability("deploy") || a.deployer == nil {
+		return
+	}
+	survived := a.deployer.Reconcile(ctx)
+	for _, w := range survived {
+		a.proxy.AddInstance(config.AIBackendConfig{
+			Name:           protocol.DeployedInstanceName(w.ModelID, w.ReplicaIndex),
+			Engine:         w.Engine,
+			Endpoint:       fmt.Sprintf("http://127.0.0.1:%d", w.HostPort),
+			Models:         []string{w.ModelID},
+			MaxConcurrency: deployedInstanceConcurrency,
+		})
+		a.logger.Infof("reconciled surviving workload runtime=%s model=%s replica=%d port=%d instance=%s",
+			w.Runtime, w.ModelID, w.ReplicaIndex, w.HostPort, w.InstanceID)
+	}
+}
+
 func (a *Agent) collectProtoGPUs(ctx context.Context) []*ailoomv1.GpuMetrics {
 	if a.collector == nil {
 		return nil
 	}
 	metrics, err := a.collector.Collect(ctx)
+	a.telMu.Lock()
 	if err != nil {
-		a.logger.Warnf("telemetry collect warning: %v", err)
-		return nil
+		msg := err.Error()
+		if msg == a.lastTelErr {
+			a.telErrStreak++
+		} else {
+			a.lastTelErr = msg
+			a.telErrStreak = 1
+		}
+		streak := a.telErrStreak
+		a.telMu.Unlock()
+		// 首次报错或每隔 10 次重复报错输出一条摘要，避免独显休眠期每 15s 刷屏。
+		if streak == 1 || streak%10 == 0 {
+			if len(metrics) > 0 {
+				a.logger.Warnf("telemetry collect warning (streak=%d, retaining cached GPU snapshot): %v", streak, err)
+			} else {
+				a.logger.Warnf("telemetry collect warning (streak=%d): %v", streak, err)
+			}
+		}
+		if len(metrics) == 0 {
+			return nil
+		}
+	} else {
+		prevStreak := a.telErrStreak
+		a.lastTelErr = ""
+		a.telErrStreak = 0
+		a.telMu.Unlock()
+		if prevStreak > 0 {
+			a.logger.Infof("telemetry collector recovered after %d warning(s)", prevStreak)
+		}
 	}
 	out := make([]*ailoomv1.GpuMetrics, 0, len(metrics))
 	allowed := make(map[int]bool, len(a.cfg.GPUAllow))
