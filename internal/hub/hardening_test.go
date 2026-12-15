@@ -467,6 +467,72 @@ func TestSplitAdminAndInferencePorts(t *testing.T) {
 	}
 }
 
+func TestAPIKeyServiceScopeAndUsageStats(t *testing.T) {
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"content":"hi"}}]}`))
+	}))
+	defer upSrv.Close()
+
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		TLS:            security.Config{Mode: security.ModeInsecure},
+		Upstreams: []config.UpstreamConfig{
+			{Name: "up-a", BaseURL: upSrv.URL, Models: []string{"m-a"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv.store.SaveService(UnifiedService{
+		Name: "svc-allowed", Enabled: true,
+		Targets: []ServiceTarget{{Type: "upstream", TargetID: "up-a", TargetModel: "m-a", Priority: 1, Weight: 100}},
+	})
+	srv.store.SaveService(UnifiedService{
+		Name: "svc-forbidden", Enabled: true,
+		Targets: []ServiceTarget{{Type: "upstream", TargetID: "up-a", TargetModel: "m-a", Priority: 1, Weight: 100}},
+	})
+
+	rec, secret := srv.store.CreateAPIKey("scoped-app", 60, []string{"svc-allowed"})
+	handler := srv.authMiddleware(srv.mux)
+
+	// 1. /v1/models only lists svc-allowed for this scoped key.
+	mReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	mReq.Header.Set("Authorization", "Bearer "+secret)
+	mRec := httptest.NewRecorder()
+	handler.ServeHTTP(mRec, mReq)
+	if !strings.Contains(mRec.Body.String(), "svc-allowed") || strings.Contains(mRec.Body.String(), "svc-forbidden") {
+		t.Fatalf("scoped /v1/models mismatch: %s", mRec.Body.String())
+	}
+
+	// 2. Allowed service succeeds (200) and increments request_count.
+	okReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"svc-allowed","messages":[{"role":"user","content":"hi"}]}`))
+	okReq.Header.Set("Authorization", "Bearer "+secret)
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed service, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	// 3. Forbidden service returns 403 and increments error_count.
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"svc-forbidden","messages":[{"role":"user","content":"hi"}]}`))
+	badReq.Header.Set("Authorization", "Bearer "+secret)
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for forbidden service, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 4. Usage stats recorded accurately.
+	keys := srv.store.ListAPIKeys()
+	if len(keys) != 1 || keys[0].ID != rec.ID || keys[0].RequestCount != 2 || keys[0].ErrorCount != 1 || keys[0].LastUsedAt == "" {
+		t.Fatalf("unexpected key usage stats: %+v", keys)
+	}
+}
+
 type fakeInferStream struct {
 	ailoomv1.TunnelService_InferenceStreamServer
 }

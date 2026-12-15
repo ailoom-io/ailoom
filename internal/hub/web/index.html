@@ -493,6 +493,10 @@
           <label for="key-qps">QPS Limit (requests / second)</label>
           <input id="key-qps" type="number" min="1" value="60" placeholder="60" />
         </div>
+        <div class="form-row">
+          <label>Allowed Services (leave all unchecked to allow all services &amp; models)</label>
+          <div id="key-services-list" class="check-grid"></div>
+        </div>
         <div id="key-modal-err" class="err-text"></div>
         <div class="dialog-actions">
           <button id="cancel-key-modal-btn" type="button" class="btn btn-ghost">Cancel</button>

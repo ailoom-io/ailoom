@@ -23,7 +23,44 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-const Version = "0.1.0-dev"
+const Version = "0.1.0"
+
+type ctxKeyType int
+
+const ctxKeyAPIKey ctxKeyType = 1
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func apiKeyFromContext(ctx context.Context) (APIKeyRecord, bool) {
+	rec, ok := ctx.Value(ctxKeyAPIKey).(APIKeyRecord)
+	return rec, ok
+}
+
+func isServiceAllowed(rec APIKeyRecord, model string) bool {
+	if len(rec.AllowedServices) == 0 {
+		return true
+	}
+	for _, s := range rec.AllowedServices {
+		if s == model {
+			return true
+		}
+	}
+	return false
+}
 
 type adminSession struct {
 	Username  string
@@ -201,14 +238,21 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				}
 			}
 		}
-		// 仅对通过管理面签发的 Key 生效 QPS 限制；配置文件内置 Key 与管理员会话不限流。
+		// 仅对通过管理面签发的 Key 生效 QPS 限制、服务作用域注入与调用统计；配置文件内置 Key 与管理员会话不限流。
 		// 桶 key 用记录 ID 而不是明文 secret，避免内存长期持有密钥。
-		if rec, ok := s.store.FindAPIKeyByHash(HashAPIKey(token)); ok && rec.QPSLimit > 0 {
-			if !s.limiter.Allow(rec.ID, rec.QPSLimit) {
+		if rec, ok := s.store.FindAPIKeyByHash(HashAPIKey(token)); ok {
+			if rec.QPSLimit > 0 && !s.limiter.Allow(rec.ID, rec.QPSLimit) {
 				w.Header().Set("Retry-After", "1")
 				writeJSON(w, http.StatusTooManyRequests, map[string]string{
 					"error": fmt.Sprintf("rate limit exceeded: %d QPS", rec.QPSLimit),
 				})
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), ctxKeyAPIKey, rec))
+			if path == "/v1/chat/completions" {
+				sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+				next.ServeHTTP(sr, r)
+				s.store.RecordAPIKeyUsage(rec.ID, sr.status >= 400)
 				return
 			}
 		}
@@ -575,7 +619,7 @@ func (s *Server) handleNodeSubroutes(w http.ResponseWriter, r *http.Request) {
 
 // handleOpenAIModels returns an OpenAI-compatible /v1/models payload aggregated from
 // both online edge nodes and configured third-party upstream API providers.
-func (s *Server) handleOpenAIModels(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	type modelEntry struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
@@ -629,6 +673,15 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, _ *http.Request) {
 			})
 		}
 	}
+	if rec, ok := apiKeyFromContext(r.Context()); ok && len(rec.AllowedServices) > 0 {
+		filtered := make([]modelEntry, 0, len(models))
+		for _, entry := range models {
+			if isServiceAllowed(rec, entry.ID) {
+				filtered = append(filtered, entry)
+			}
+		}
+		models = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   models,
@@ -654,6 +707,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &envelope)
+
+	// 若该 API Key 绑定了允许访问的 Services 白名单，越权调用直接拒绝。
+	if rec, ok := apiKeyFromContext(r.Context()); ok && !isServiceAllowed(rec, envelope.Model) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": fmt.Sprintf("API key %q is not authorized for service/model %q", rec.Name, envelope.Model),
+		})
+		return
+	}
 
 	// 1) 强制指定外部端点（运维排障用，优先于其它策略）。
 	if endpointID := r.Header.Get("X-AILoom-Endpoint-ID"); endpointID != "" {

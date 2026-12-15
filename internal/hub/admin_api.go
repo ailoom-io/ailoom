@@ -685,8 +685,9 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"keys": list})
 	case http.MethodPost:
 		var req struct {
-			Name     string `json:"name"`
-			QPSLimit int    `json:"qps_limit"`
+			Name            string   `json:"name"`
+			QPSLimit        int      `json:"qps_limit"`
+			AllowedServices []string `json:"allowed_services"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -695,19 +696,20 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.Name) == "" {
 			req.Name = "app-client"
 		}
-		rec, secret := s.store.CreateAPIKey(req.Name, req.QPSLimit)
-		s.logger.Infof("issued API key id=%s name=%s prefix=%s", rec.ID, rec.Name, rec.KeyPrefix)
+		rec, secret := s.store.CreateAPIKey(req.Name, req.QPSLimit, req.AllowedServices)
+		s.logger.Infof("issued API key id=%s name=%s prefix=%s scope=%v", rec.ID, rec.Name, rec.KeyPrefix, rec.AllowedServices)
 		// 明文 Key 只在这里返回一次，并禁止缓存。
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"id":         rec.ID,
-			"name":       rec.Name,
-			"qps_limit":  rec.QPSLimit,
-			"active":     rec.Active,
-			"created_at": rec.CreatedAt,
-			"key_prefix": rec.KeyPrefix,
-			"key_last4":  rec.KeyLast4,
-			"secret":     secret,
+			"id":               rec.ID,
+			"name":             rec.Name,
+			"qps_limit":        rec.QPSLimit,
+			"allowed_services": rec.AllowedServices,
+			"active":           rec.Active,
+			"created_at":       rec.CreatedAt,
+			"key_prefix":       rec.KeyPrefix,
+			"key_last4":        rec.KeyLast4,
+			"secret":           secret,
 		})
 	case http.MethodDelete:
 		id := r.URL.Query().Get("id")

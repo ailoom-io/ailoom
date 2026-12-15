@@ -26,6 +26,7 @@
   let cachedNodes = [];
   let cachedModels = [];
   let cachedDeployments = [];
+  let cachedServices = [];
   let cachedUpstreams = [];
   let cachedEndpoints = [];
   let activeLoginTab = "admin";
@@ -180,6 +181,7 @@
 
     cachedNodes = nodesData.nodes || [];
     cachedDeployments = deps.deployments || [];
+    cachedServices = svcs.services || [];
     cachedUpstreams = ups.upstreams || [];
     cachedEndpoints = eps.endpoints || [];
     renderStatus(status);
@@ -188,7 +190,7 @@
     renderModelSelect(openAIModels.data || []);
     renderRegisteredModels(regModels.models || []);
     renderDeployments(cachedDeployments);
-    renderServices(svcs.services || []);
+    renderServices(cachedServices);
     renderAPIKeys(keys.keys || []);
     renderUnifiedUpstreams(cachedUpstreams, cachedEndpoints);
     renderExtensions(exts.extensions || []);
@@ -589,14 +591,24 @@
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
-      const title = document.createElement("div");
-      title.textContent = `${k.name} (QPS: ${k.qps_limit})`;
+      const titleRow = document.createElement("div");
+      titleRow.className = "badge-row";
+      const title = document.createElement("strong");
+      title.textContent = k.name;
+      titleRow.appendChild(title);
+      titleRow.appendChild(badge(`QPS: ${k.qps_limit}`, "badge-neutral"));
+      const hasScope = k.allowed_services && k.allowed_services.length > 0;
+      titleRow.appendChild(badge(hasScope ? "scope: " + k.allowed_services.join(", ") : "scope: all", hasScope ? "badge-blue" : "badge-green"));
+
       const code = document.createElement("code");
       code.textContent = `${k.key_prefix}…${k.key_last4}`;
       const meta = document.createElement("div");
       meta.className = "item-meta";
-      meta.textContent = `id=${k.id} · hash-only storage · created ${k.created_at}`;
-      left.appendChild(title);
+      const reqs = k.request_count || 0;
+      const errs = k.error_count || 0;
+      const lastUsed = k.last_used_at ? k.last_used_at.replace("T", " ") : "never";
+      meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · last_used=${lastUsed} · created ${k.created_at}`;
+      left.appendChild(titleRow);
       left.appendChild(code);
       left.appendChild(meta);
 
@@ -1689,6 +1701,22 @@
 
   function openKeyModal() {
     $("key-modal-err").textContent = "";
+    const box = $("key-services-list");
+    box.innerHTML = "";
+    if (!cachedServices.length) {
+      box.innerHTML = '<span class="hint">No unified services yet — key will allow all models.</span>';
+    } else {
+      cachedServices.forEach((svc) => {
+        const lbl = document.createElement("label");
+        lbl.className = "check-chip";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = svc.name;
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(svc.name));
+        box.appendChild(lbl);
+      });
+    }
     $("key-modal").classList.remove("hidden");
     $("key-name").focus();
   }
@@ -1715,10 +1743,12 @@
     $("key-modal-err").textContent = "";
     const name = $("key-name").value.trim() || "app-client";
     const qps_limit = parseInt($("key-qps").value, 10) || 60;
+    const allowed_services = Array.from($("key-services-list").querySelectorAll("input[type=checkbox]:checked"))
+      .map((cb) => cb.value);
     const res = await apiFetch("/api/v1/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, qps_limit }),
+      body: JSON.stringify({ name, qps_limit, allowed_services }),
     });
     const data = await res.json();
     if (!res.ok) {

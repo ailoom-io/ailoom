@@ -662,3 +662,27 @@ input, select, textarea {
   min-height: 180px;
   max-height: 460px;
 }
+
+.check-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #0d1320;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.check-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--panel-elev);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}

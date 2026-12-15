@@ -154,14 +154,18 @@ func (d ServiceDeployment) ReplicaSummary() string {
 
 // APIKeyRecord 只保存 Key 的哈希与展示片段，明文 secret 只在创建响应里出现一次。
 type APIKeyRecord struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	KeyHash   string `json:"key_hash,omitempty"` // sha256(secret) 的 hex，列表接口不返回
-	KeyPrefix string `json:"key_prefix"`         // 例如 sk-ailoom-abcd，供 UI 识别
-	KeyLast4  string `json:"key_last4"`
-	QPSLimit  int    `json:"qps_limit"`
-	Active    bool   `json:"active"`
-	CreatedAt string `json:"created_at"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	KeyHash         string   `json:"key_hash,omitempty"` // sha256(secret) 的 hex，列表接口不返回
+	KeyPrefix       string   `json:"key_prefix"`         // 例如 sk-ailoom-abcd，供 UI 识别
+	KeyLast4        string   `json:"key_last4"`
+	QPSLimit        int      `json:"qps_limit"`
+	AllowedServices []string `json:"allowed_services,omitempty"` // 空 = 允许访问全部服务/模型
+	RequestCount    int64    `json:"request_count,omitempty"`
+	ErrorCount      int64    `json:"error_count,omitempty"`
+	LastUsedAt      string   `json:"last_used_at,omitempty"`
+	Active          bool     `json:"active"`
+	CreatedAt       string   `json:"created_at"`
 }
 
 // ExternalEndpoint 表示一台「已经跑好推理服务、但没有安装 Agent」的机器。
@@ -218,9 +222,10 @@ type persistentState struct {
 // StateStore manages lightweight JSON-persisted management plane state (models,
 // deployments, API keys, and dynamic third-party upstreams) with zero external DB deps.
 type StateStore struct {
-	mu       sync.RWMutex
-	filePath string
-	state    persistentState
+	mu            sync.RWMutex
+	filePath      string
+	state         persistentState
+	lastUsageSave time.Time
 }
 
 func NewStateStore(filePath string, initialUpstreams []config.UpstreamConfig) (*StateStore, error) {
@@ -449,11 +454,20 @@ func (s *StateStore) DeleteDeployment(id string) bool {
 	return false
 }
 
+func cloneAPIKey(rec APIKeyRecord) APIKeyRecord {
+	if len(rec.AllowedServices) > 0 {
+		rec.AllowedServices = append([]string(nil), rec.AllowedServices...)
+	}
+	return rec
+}
+
 func (s *StateStore) ListAPIKeys() []APIKeyRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]APIKeyRecord, len(s.state.APIKeys))
-	copy(out, s.state.APIKeys)
+	for i, rec := range s.state.APIKeys {
+		out[i] = cloneAPIKey(rec)
+	}
 	return out
 }
 
@@ -472,18 +486,31 @@ func (s *StateStore) FindAPIKeyByHash(hash string) (APIKeyRecord, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.APIKeys {
 		if rec.Active && subtle.ConstantTimeCompare([]byte(rec.KeyHash), []byte(hash)) == 1 {
-			return rec, true
+			return cloneAPIKey(rec), true
 		}
 	}
 	return APIKeyRecord{}, false
 }
 
 // CreateAPIKey 生成新 Key 并返回记录与明文；明文只应在本次响应里返回给调用方。
-func (s *StateStore) CreateAPIKey(name string, qps int) (APIKeyRecord, string) {
+func (s *StateStore) CreateAPIKey(name string, qps int, allowedServices []string) (APIKeyRecord, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if qps <= 0 {
 		qps = 60
+	}
+	cleanScope := make([]string, 0, len(allowedServices))
+	seen := make(map[string]struct{}, len(allowedServices))
+	for _, svc := range allowedServices {
+		svc = strings.TrimSpace(svc)
+		if svc == "" {
+			continue
+		}
+		if _, dup := seen[svc]; dup {
+			continue
+		}
+		seen[svc] = struct{}{}
+		cleanScope = append(cleanScope, svc)
 	}
 	secret := "sk-ailoom-" + longRandToken()
 	prefixLen := len("sk-ailoom-") + 4
@@ -491,18 +518,44 @@ func (s *StateStore) CreateAPIKey(name string, qps int) (APIKeyRecord, string) {
 		prefixLen = len(secret) / 2
 	}
 	rec := APIKeyRecord{
-		ID:        "key-" + shortRandID(),
-		Name:      name,
-		KeyHash:   HashAPIKey(secret),
-		KeyPrefix: secret[:prefixLen],
-		KeyLast4:  secret[len(secret)-4:],
-		QPSLimit:  qps,
-		Active:    true,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		ID:              "key-" + shortRandID(),
+		Name:            name,
+		KeyHash:         HashAPIKey(secret),
+		KeyPrefix:       secret[:prefixLen],
+		KeyLast4:        secret[len(secret)-4:],
+		QPSLimit:        qps,
+		AllowedServices: cleanScope,
+		Active:          true,
+		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
 	s.state.APIKeys = append(s.state.APIKeys, rec)
 	s.saveLocked()
-	return rec, secret
+	return cloneAPIKey(rec), secret
+}
+
+// RecordAPIKeyUsage 累加单次推理调用统计，并做 10s 节流落盘以兼顾持久化与高 QPS 性能。
+func (s *StateStore) RecordAPIKeyUsage(id string, failed bool) {
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.APIKeys {
+		if s.state.APIKeys[i].ID != id {
+			continue
+		}
+		s.state.APIKeys[i].RequestCount++
+		if failed {
+			s.state.APIKeys[i].ErrorCount++
+		}
+		now := time.Now().UTC()
+		s.state.APIKeys[i].LastUsedAt = now.Format(time.RFC3339)
+		if now.Sub(s.lastUsageSave) >= 10*time.Second {
+			s.lastUsageSave = now
+			s.saveLocked()
+		}
+		return
+	}
 }
 
 func (s *StateStore) RevokeAPIKey(id string) bool {
