@@ -41,6 +41,7 @@ type HubConfig struct {
 	EdgeOverflowUtilPercent int              `json:"edge_overflow_util_percent,omitempty"` // 默认 80
 	LogFile                 string           `json:"log_file,omitempty"`
 	StateFile               string           `json:"state_file,omitempty"`
+	AlertWebhookURL         string           `json:"alert_webhook_url,omitempty"` // 告警外发 Webhook（支持飞书/钉钉/企业微信/Slack/通用 HTTP）
 	TLS                     security.Config  `json:"tls"`
 	Auth                    AuthConfig       `json:"auth,omitempty"`
 	Upstreams               []UpstreamConfig `json:"upstreams,omitempty"`

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -368,4 +369,76 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.metrics.Snapshot())
+}
+
+func promEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return strings.ReplaceAll(s, "\n", `\n`)
+}
+
+// handlePrometheusMetrics 以标准 Prometheus 文本格式暴露集群与 API Key 指标（GET /metrics）。
+func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+		return
+	}
+	snap := s.metrics.Snapshot()
+	nodes := s.registry.List()
+	keys := s.store.ListAPIKeys()
+
+	var b strings.Builder
+	b.WriteString("# HELP ailoom_nodes_online Number of online compute nodes.\n")
+	b.WriteString("# TYPE ailoom_nodes_online gauge\n")
+	fmt.Fprintf(&b, "ailoom_nodes_online %d\n", snap.KPIs.OnlineNodes)
+
+	totalGPUs := 0
+	for _, n := range nodes {
+		totalGPUs += len(n.GPUs)
+	}
+	b.WriteString("# HELP ailoom_accelerators_total Total authorized GPUs/NPUs across online nodes.\n")
+	b.WriteString("# TYPE ailoom_accelerators_total gauge\n")
+	fmt.Fprintf(&b, "ailoom_accelerators_total %d\n", totalGPUs)
+
+	b.WriteString("# HELP ailoom_node_gpu_utilization_percent Average GPU utilization per node.\n")
+	b.WriteString("# TYPE ailoom_node_gpu_utilization_percent gauge\n")
+	b.WriteString("# HELP ailoom_node_vram_used_bytes VRAM used in bytes per node.\n")
+	b.WriteString("# TYPE ailoom_node_vram_used_bytes gauge\n")
+	b.WriteString("# HELP ailoom_node_inflight_requests Active inference requests per node.\n")
+	b.WriteString("# TYPE ailoom_node_inflight_requests gauge\n")
+	for _, n := range nodes {
+		util, usedMB, _ := gpuTotals(n)
+		lbl := promEscape(n.NodeID)
+		fmt.Fprintf(&b, "ailoom_node_gpu_utilization_percent{node=%q} %.2f\n", lbl, util)
+		fmt.Fprintf(&b, "ailoom_node_vram_used_bytes{node=%q} %d\n", lbl, usedMB*1024*1024)
+		fmt.Fprintf(&b, "ailoom_node_inflight_requests{node=%q} %d\n", lbl, n.ActiveInferences)
+	}
+
+	b.WriteString("# HELP ailoom_inference_latency_ms Inference latency percentiles in milliseconds.\n")
+	b.WriteString("# TYPE ailoom_inference_latency_ms gauge\n")
+	fmt.Fprintf(&b, "ailoom_inference_latency_ms{quantile=\"0.5\"} %d\n", snap.Latency.P50)
+	fmt.Fprintf(&b, "ailoom_inference_latency_ms{quantile=\"0.95\"} %d\n", snap.Latency.P95)
+	fmt.Fprintf(&b, "ailoom_inference_latency_ms{quantile=\"0.99\"} %d\n", snap.Latency.P99)
+
+	b.WriteString("# HELP ailoom_alerts_firing Currently firing alerts count.\n")
+	b.WriteString("# TYPE ailoom_alerts_firing gauge\n")
+	fmt.Fprintf(&b, "ailoom_alerts_firing %d\n", snap.KPIs.FiringAlerts)
+
+	b.WriteString("# HELP ailoom_apikey_requests_total Total inference requests per API key.\n")
+	b.WriteString("# TYPE ailoom_apikey_requests_total counter\n")
+	b.WriteString("# HELP ailoom_apikey_errors_total Total failed inference requests per API key.\n")
+	b.WriteString("# TYPE ailoom_apikey_errors_total counter\n")
+	b.WriteString("# HELP ailoom_apikey_tokens_total Total tokens consumed per API key.\n")
+	b.WriteString("# TYPE ailoom_apikey_tokens_total counter\n")
+	for _, k := range keys {
+		idLbl := promEscape(k.ID)
+		nameLbl := promEscape(k.Name)
+		fmt.Fprintf(&b, "ailoom_apikey_requests_total{key_id=%q,name=%q} %d\n", idLbl, nameLbl, k.RequestCount)
+		fmt.Fprintf(&b, "ailoom_apikey_errors_total{key_id=%q,name=%q} %d\n", idLbl, nameLbl, k.ErrorCount)
+		fmt.Fprintf(&b, "ailoom_apikey_tokens_total{key_id=%q,name=%q} %d\n", idLbl, nameLbl, k.TotalTokens)
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }

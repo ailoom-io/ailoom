@@ -40,6 +40,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/metrics", s.handleMetrics)
 	mux.HandleFunc("/api/v1/alerts", s.handleAlerts)
 	mux.HandleFunc("/api/v1/alerts/ack", s.handleAckAlert)
+	mux.HandleFunc("/api/v1/alerts/webhook", s.handleAlertWebhook)
 	mux.HandleFunc("/api/v1/logs", s.handleHubLogs)
 }
 

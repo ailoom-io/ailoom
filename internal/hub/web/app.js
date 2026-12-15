@@ -29,8 +29,66 @@
   let cachedServices = [];
   let cachedUpstreams = [];
   let cachedEndpoints = [];
+  let cachedKeys = [];
+  let cachedAlertsData = { alerts: [], counts: {} };
   let activeLoginTab = "admin";
   let activeModelTab = "url";
+  let editingServiceID = "";
+  let editingEndpointID = "";
+
+  const PAGE_SIZE = 10;
+  const pageState = {
+    nodes: 1,
+    models: 1,
+    deployments: 1,
+    services: 1,
+    upstreams: 1,
+    keys: 1,
+    alerts: 1,
+  };
+
+  function slicePage(listKey, items, pagerId, onChange, pageSize = PAGE_SIZE) {
+    const total = items.length;
+    const pager = $(pagerId);
+    if (total === 0) {
+      if (pager) pager.innerHTML = "";
+      return [];
+    }
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    if (pageState[listKey] > totalPages) pageState[listKey] = totalPages;
+    if (pageState[listKey] < 1) pageState[listKey] = 1;
+    const page = pageState[listKey];
+    const start = (page - 1) * pageSize;
+    const end = Math.min(start + pageSize, total);
+
+    if (pager) {
+      pager.innerHTML = "";
+      if (total > pageSize) {
+        const info = document.createElement("span");
+        info.textContent = `Showing ${start + 1}–${end} of ${total}`;
+        const btns = document.createElement("div");
+        btns.className = "pager-btns";
+        const prev = document.createElement("button");
+        prev.className = "btn btn-secondary btn-xs";
+        prev.textContent = "Prev";
+        prev.disabled = page <= 1;
+        prev.addEventListener("click", () => { pageState[listKey] = page - 1; onChange(); });
+        const cur = document.createElement("span");
+        cur.textContent = `${page} / ${totalPages}`;
+        const next = document.createElement("button");
+        next.className = "btn btn-secondary btn-xs";
+        next.textContent = "Next";
+        next.disabled = page >= totalPages;
+        next.addEventListener("click", () => { pageState[listKey] = page + 1; onChange(); });
+        btns.appendChild(prev);
+        btns.appendChild(cur);
+        btns.appendChild(next);
+        pager.appendChild(info);
+        pager.appendChild(btns);
+      }
+    }
+    return items.slice(start, end);
+  }
 
   function setLoginTab(tab) {
     activeLoginTab = tab === "key" ? "key" : "admin";
@@ -184,6 +242,8 @@
     cachedServices = svcs.services || [];
     cachedUpstreams = ups.upstreams || [];
     cachedEndpoints = eps.endpoints || [];
+    cachedKeys = keys.keys || [];
+    cachedAlertsData = alerts || { alerts: [], counts: {} };
     renderStatus(status);
     renderNodes(cachedNodes);
     renderLogSources(cachedNodes);
@@ -191,12 +251,12 @@
     renderRegisteredModels(regModels.models || []);
     renderDeployments(cachedDeployments);
     renderServices(cachedServices);
-    renderAPIKeys(keys.keys || []);
+    renderAPIKeys(cachedKeys);
     renderUnifiedUpstreams(cachedUpstreams, cachedEndpoints);
     renderExtensions(exts.extensions || []);
     renderMetrics(metrics);
-    renderAlerts(alerts);
-    renderCurlSnippet(keys.keys || [], openAIModels.data || []);
+    renderAlerts(cachedAlertsData);
+    renderCurlSnippet(cachedKeys, openAIModels.data || []);
   }
 
   function renderStatus(s) {
@@ -222,11 +282,12 @@
     if (!nodes.length) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
-      empty.textContent = "No edge nodes connected yet. Start ailoom-agent to connect.";
+      empty.textContent = "No compute nodes connected yet. Start ailoom-agent to connect.";
       box.appendChild(empty);
+      if ($("nodes-pager")) $("nodes-pager").innerHTML = "";
       return;
     }
-    nodes.forEach((node) => {
+    slicePage("nodes", nodes, "nodes-pager", () => renderNodes(cachedNodes), 8).forEach((node) => {
       const card = document.createElement("div");
       card.className = "node-card";
 
@@ -376,9 +437,10 @@
     }
     if (!cachedModels.length) {
       box.innerHTML = '<div class="empty-state">No registered models yet. Click "+ Register Model" to upload or link a model.</div>';
+      if ($("models-pager")) $("models-pager").innerHTML = "";
       return;
     }
-    cachedModels.forEach((m) => {
+    slicePage("models", cachedModels, "models-pager", () => renderRegisteredModels(cachedModels)).forEach((m) => {
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
@@ -431,9 +493,10 @@
     box.innerHTML = "";
     if (!deps.length) {
       box.innerHTML = '<div class="empty-state">No deployments created yet.</div>';
+      if ($("deployments-pager")) $("deployments-pager").innerHTML = "";
       return;
     }
-    deps.forEach((d) => {
+    slicePage("deployments", deps, "deployments-pager", () => renderDeployments(cachedDeployments)).forEach((d) => {
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
@@ -540,9 +603,10 @@
     box.innerHTML = "";
     if (!services.length) {
       box.innerHTML = '<div class="empty-state">No unified services yet. Click "+ New Service" to map one unified name across nodes, deployments, or upstreams.</div>';
+      if ($("services-pager")) $("services-pager").innerHTML = "";
       return;
     }
-    services.forEach((svc) => {
+    slicePage("services", services, "services-pager", () => renderServices(cachedServices)).forEach((svc) => {
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
@@ -567,6 +631,14 @@
       left.appendChild(titleRow);
       left.appendChild(meta);
 
+      const actions = document.createElement("div");
+      actions.className = "action-row";
+      const editBtn = document.createElement("button");
+      editBtn.className = "btn btn-secondary";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => openSvcModal(svc));
+      actions.appendChild(editBtn);
+
       const del = document.createElement("button");
       del.className = "btn btn-danger";
       del.textContent = "Delete";
@@ -574,8 +646,10 @@
         await apiFetch(`/api/v1/services?id=${encodeURIComponent(svc.id)}`, { method: "DELETE" });
         refreshAll();
       });
+      actions.appendChild(del);
+
       row.appendChild(left);
-      row.appendChild(del);
+      row.appendChild(actions);
       box.appendChild(row);
     });
   }
@@ -585,9 +659,10 @@
     box.innerHTML = "";
     if (!keys.length) {
       box.innerHTML = '<div class="empty-state">No dynamically issued API keys yet.</div>';
+      if ($("keys-pager")) $("keys-pager").innerHTML = "";
       return;
     }
-    keys.forEach((k) => {
+    slicePage("keys", keys, "keys-pager", () => renderAPIKeys(cachedKeys)).forEach((k) => {
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
@@ -606,8 +681,9 @@
       meta.className = "item-meta";
       const reqs = k.request_count || 0;
       const errs = k.error_count || 0;
+      const toks = k.total_tokens || 0;
       const lastUsed = k.last_used_at ? k.last_used_at.replace("T", " ") : "never";
-      meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · last_used=${lastUsed} · created ${k.created_at}`;
+      meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · tokens=${toks} · last_used=${lastUsed} · created ${k.created_at}`;
       left.appendChild(titleRow);
       left.appendChild(code);
       left.appendChild(meta);
@@ -632,41 +708,56 @@
     const box = $("upstreams-list");
     if (!box) return;
     box.innerHTML = "";
-    const hasCloud = ups && ups.length > 0;
-    const hasSelf = eps && eps.length > 0;
-    if (!hasCloud && !hasSelf) {
+    const combined = [
+      ...(ups || []).map((u) => ({ kind: "cloud_api", item: u })),
+      ...(eps || []).map((ep) => ({ kind: "self_hosted", item: ep })),
+    ];
+    if (!combined.length) {
       box.innerHTML = '<div class="empty-state">No external upstreams configured. Click "+ Add Upstream" to add a Cloud API or Self-Hosted endpoint.</div>';
+      if ($("upstreams-pager")) $("upstreams-pager").innerHTML = "";
       return;
     }
-    (ups || []).forEach((u) => {
-      const row = document.createElement("div");
-      row.className = "item-row";
-      const left = document.createElement("div");
-      const titleRow = document.createElement("div");
-      titleRow.className = "badge-row";
-      const title = document.createElement("strong");
-      title.textContent = u.name;
-      titleRow.appendChild(title);
-      titleRow.appendChild(badge("Cloud API", "badge-blue"));
-      const meta = document.createElement("div");
-      meta.className = "item-meta";
-      meta.textContent = `${u.base_url} · models: ${(u.models || []).join(", ") || "(none)"}`;
-      left.appendChild(titleRow);
-      left.appendChild(meta);
+    slicePage("upstreams", combined, "upstreams-pager", () => renderUnifiedUpstreams(cachedUpstreams, cachedEndpoints)).forEach((entry) => {
+      if (entry.kind === "cloud_api") {
+        const u = entry.item;
+        const row = document.createElement("div");
+        row.className = "item-row";
+        const left = document.createElement("div");
+        const titleRow = document.createElement("div");
+        titleRow.className = "badge-row";
+        const title = document.createElement("strong");
+        title.textContent = u.name;
+        titleRow.appendChild(title);
+        titleRow.appendChild(badge("Cloud API", "badge-blue"));
+        const meta = document.createElement("div");
+        meta.className = "item-meta";
+        meta.textContent = `${u.base_url} · models: ${(u.models || []).join(", ") || "(none)"}`;
+        left.appendChild(titleRow);
+        left.appendChild(meta);
 
-      const del = document.createElement("button");
-      del.className = "btn btn-danger";
-      del.textContent = "Delete";
-      del.addEventListener("click", async () => {
-        await apiFetch(`/api/v1/upstreams?name=${encodeURIComponent(u.name)}`, { method: "DELETE" });
-        refreshAll();
-      });
-      row.appendChild(left);
-      row.appendChild(del);
-      box.appendChild(row);
-    });
+        const actions = document.createElement("div");
+        actions.className = "action-row";
+        const editBtn = document.createElement("button");
+        editBtn.className = "btn btn-secondary";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => openUpModal({ kind: "cloud_api", item: u }));
+        actions.appendChild(editBtn);
 
-    (eps || []).forEach((ep) => {
+        const del = document.createElement("button");
+        del.className = "btn btn-danger";
+        del.textContent = "Delete";
+        del.addEventListener("click", async () => {
+          await apiFetch(`/api/v1/upstreams?name=${encodeURIComponent(u.name)}`, { method: "DELETE" });
+          refreshAll();
+        });
+        actions.appendChild(del);
+        row.appendChild(left);
+        row.appendChild(actions);
+        box.appendChild(row);
+        return;
+      }
+
+      const ep = entry.item;
       const row = document.createElement("div");
       row.className = "item-row";
       const left = document.createElement("div");
@@ -694,6 +785,14 @@
         left.appendChild(err);
       }
 
+      const actions = document.createElement("div");
+      actions.className = "action-row";
+      const editBtn = document.createElement("button");
+      editBtn.className = "btn btn-secondary";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => openUpModal({ kind: "self_hosted", item: ep }));
+      actions.appendChild(editBtn);
+
       const del = document.createElement("button");
       del.className = "btn btn-danger";
       del.textContent = "Delete";
@@ -701,8 +800,9 @@
         await apiFetch(`/api/v1/endpoints?id=${encodeURIComponent(ep.id)}`, { method: "DELETE" });
         refreshAll();
       });
+      actions.appendChild(del);
       row.appendChild(left);
-      row.appendChild(del);
+      row.appendChild(actions);
       box.appendChild(row);
     });
   }
@@ -849,9 +949,10 @@
       `firing ${counts.firing || 0} · acked ${counts.acked || 0} · resolved ${counts.resolved || 0}`;
     if (!alerts.length) {
       box.innerHTML = '<div class="empty-state">No alerts recorded. Rules: node offline, GPU overload, deploy failure, latency P95 SLA.</div>';
+      if ($("alerts-pager")) $("alerts-pager").innerHTML = "";
       return;
     }
-    alerts.slice(0, 40).forEach((a) => {
+    slicePage("alerts", alerts, "alerts-pager", () => renderAlerts(cachedAlertsData), 10).forEach((a) => {
       const row = document.createElement("div");
       row.className = "alert-row";
 
@@ -1642,20 +1743,35 @@
     container.appendChild(row);
   }
 
-  function openSvcModal() {
+  function openSvcModal(existing) {
     $("svc-modal-err").textContent = "";
-    $("svc-name").value = "";
-    $("svc-desc").value = "";
+    editingServiceID = existing ? (existing.id || "") : "";
+    $("service-modal").querySelector("h3").textContent = existing ? "Edit Unified Service" : "Create Unified Service";
+    $("svc-name").value = existing ? (existing.name || "") : "";
+    $("svc-desc").value = existing ? (existing.description || "") : "";
     $("svc-targets-container").innerHTML = "";
-    const hasLocal = cachedDeployments.some((d) => d.status !== "stopped") ||
-      cachedNodes.some((n) => (n.models || []).length > 0);
-    appendServiceTargetRow({ type: hasLocal ? "deployment" : "upstream", priority: 1, weight: 100 });
+    if (existing && existing.targets && existing.targets.length) {
+      existing.targets.forEach((t) => {
+        const uiType = (t.type === "upstream" || t.type === "endpoint") ? "upstream" : "deployment";
+        appendServiceTargetRow({
+          type: uiType,
+          target_id: t.target_id,
+          target_model: t.target_model,
+          priority: t.priority,
+          weight: t.weight,
+        });
+      });
+    } else {
+      const hasLocal = cachedDeployments.some((d) => d.status !== "stopped") ||
+        cachedNodes.some((n) => (n.models || []).length > 0);
+      appendServiceTargetRow({ type: hasLocal ? "deployment" : "upstream", priority: 1, weight: 100 });
+    }
     $("service-modal").classList.remove("hidden");
     $("svc-name").focus();
   }
   function closeSvcModal() { $("service-modal").classList.add("hidden"); }
 
-  $("open-svc-modal-btn").addEventListener("click", openSvcModal);
+  $("open-svc-modal-btn").addEventListener("click", () => openSvcModal(null));
   $("close-svc-modal-btn").addEventListener("click", closeSvcModal);
   $("cancel-svc-modal-btn").addEventListener("click", closeSvcModal);
   $("add-svc-target-btn").addEventListener("click", () => appendServiceTargetRow({ type: "upstream", priority: 2, weight: 100 }));
@@ -1684,6 +1800,7 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        id: editingServiceID,
         name,
         description: $("svc-desc").value.trim(),
         enabled: true,
@@ -1722,9 +1839,27 @@
   }
   function closeKeyModal() { $("key-modal").classList.add("hidden"); }
 
-  function openUpModal() {
+  function openUpModal(existing) {
     $("up-modal-err").textContent = "";
     $("up-probe-msg").textContent = "";
+    editingEndpointID = "";
+    $("upstream-modal").querySelector("h3").textContent = existing ? "Edit External Upstream" : "Add External Upstream";
+    if (existing && existing.item) {
+      $("up-kind").value = existing.kind;
+      $("up-kind").disabled = true;
+      $("up-name").value = existing.item.name || "";
+      $("up-url").value = existing.item.base_url || "";
+      $("up-key").value = "";
+      $("up-models").value = (existing.item.models || []).join(", ");
+      if (existing.kind === "self_hosted") editingEndpointID = existing.item.id || "";
+    } else {
+      $("up-kind").disabled = false;
+      $("up-kind").value = "cloud_api";
+      $("up-name").value = "";
+      $("up-url").value = "";
+      $("up-key").value = "";
+      $("up-models").value = "";
+    }
     $("upstream-modal").classList.remove("hidden");
     $("up-name").focus();
   }
@@ -1734,9 +1869,60 @@
   $("close-key-modal-btn").addEventListener("click", closeKeyModal);
   $("cancel-key-modal-btn").addEventListener("click", closeKeyModal);
 
-  $("open-up-modal-btn").addEventListener("click", openUpModal);
+  $("open-up-modal-btn").addEventListener("click", () => openUpModal(null));
   $("close-up-modal-btn").addEventListener("click", closeUpModal);
   $("cancel-up-modal-btn").addEventListener("click", closeUpModal);
+
+  async function openWebhookModal() {
+    $("webhook-err").textContent = "";
+    $("webhook-msg").textContent = "";
+    try {
+      const res = await apiFetch("/api/v1/alerts/webhook");
+      if (res.ok) {
+        const data = await res.json();
+        $("webhook-url").value = data.url || "";
+      }
+    } catch (_) {}
+    $("webhook-modal").classList.remove("hidden");
+    $("webhook-url").focus();
+  }
+  function closeWebhookModal() { $("webhook-modal").classList.add("hidden"); }
+  $("open-webhook-modal-btn").addEventListener("click", openWebhookModal);
+  $("close-webhook-modal-btn").addEventListener("click", closeWebhookModal);
+  $("cancel-webhook-modal-btn").addEventListener("click", closeWebhookModal);
+
+  $("test-webhook-btn").addEventListener("click", async () => {
+    $("webhook-err").textContent = "";
+    $("webhook-msg").textContent = "Sending test...";
+    const res = await apiFetch("/api/v1/alerts/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: $("webhook-url").value.trim(), test: true }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $("webhook-msg").textContent = "";
+      $("webhook-err").textContent = data.error || "Test failed";
+      return;
+    }
+    $("webhook-msg").textContent = (data.ok ? "OK: " : "Failed: ") + (data.message || "");
+  });
+
+  $("webhook-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("webhook-err").textContent = "";
+    const res = await apiFetch("/api/v1/alerts/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: $("webhook-url").value.trim(), test: false }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      $("webhook-err").textContent = data.error || "Failed to save webhook";
+      return;
+    }
+    closeWebhookModal();
+  });
 
   $("key-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1820,7 +2006,7 @@
       res = await apiFetch("/api/v1/endpoints", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, base_url, api_key, models, protocol: "openai_http", test: false }),
+        body: JSON.stringify({ id: editingEndpointID, name, base_url, api_key, models, protocol: "openai_http", test: false }),
       });
     } else {
       res = await apiFetch("/api/v1/upstreams", {

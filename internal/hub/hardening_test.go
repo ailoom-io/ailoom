@@ -533,6 +533,84 @@ func TestAPIKeyServiceScopeAndUsageStats(t *testing.T) {
 	}
 }
 
+func TestEmbeddingsTokenStatsPrometheusAndAlertWebhook(t *testing.T) {
+	// 1. Mock OpenAI embeddings upstream returning usage tokens.
+	var gotPath string
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}`))
+	}))
+	defer upSrv.Close()
+
+	// 2. Mock webhook receiver.
+	webhookReceived := make(chan string, 2)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if txt, ok := body["text"].(string); ok {
+			webhookReceived <- txt
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		TLS:            security.Config{Mode: security.ModeInsecure},
+		Upstreams: []config.UpstreamConfig{
+			{Name: "embed-up", BaseURL: upSrv.URL, Models: []string{"bge-m3"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	rec, secret := srv.store.CreateAPIKey("rag-app", 60, nil)
+	handler := srv.authMiddleware(srv.mux)
+
+	// Call /v1/embeddings -> routes to upstream and captures 12 tokens.
+	embReq := httptest.NewRequest(http.MethodPost, "/v1/embeddings",
+		bytes.NewBufferString(`{"model":"bge-m3","input":"hello world"}`))
+	embReq.Header.Set("Authorization", "Bearer "+secret)
+	embRec := httptest.NewRecorder()
+	handler.ServeHTTP(embRec, embReq)
+	if embRec.Code != http.StatusOK || gotPath != "/v1/embeddings" {
+		t.Fatalf("embeddings failed: code=%d path=%q body=%s", embRec.Code, gotPath, embRec.Body.String())
+	}
+	keys := srv.store.ListAPIKeys()
+	if len(keys) != 1 || keys[0].ID != rec.ID || keys[0].TotalTokens != 12 || keys[0].PromptTokens != 12 {
+		t.Fatalf("expected 12 prompt/total tokens recorded, got %+v", keys)
+	}
+
+	// Prometheus /metrics exposes standard counters & gauges.
+	promRec := httptest.NewRecorder()
+	srv.handlePrometheusMetrics(promRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	promBody := promRec.Body.String()
+	if promRec.Code != http.StatusOK ||
+		!strings.Contains(promBody, "ailoom_nodes_online") ||
+		!strings.Contains(promBody, `ailoom_apikey_tokens_total{key_id="`+rec.ID+`",name="rag-app"} 12`) {
+		t.Fatalf("unexpected /metrics output:\n%s", promBody)
+	}
+
+	// Configure Alert Webhook and test firing delivery.
+	whSave := httptest.NewRecorder()
+	srv.handleAlertWebhook(whSave, httptest.NewRequest(http.MethodPost, "/api/v1/alerts/webhook",
+		bytes.NewBufferString(`{"url":"`+whSrv.URL+`","test":false}`)))
+	if whSave.Code != http.StatusOK {
+		t.Fatalf("save webhook failed: %d %s", whSave.Code, whSave.Body.String())
+	}
+	srv.alerts.Raise(AlertNodeOffline, "node-wh-01", "critical", "node disconnected")
+	select {
+	case msg := <-webhookReceived:
+		if !strings.Contains(msg, "node-wh-01") {
+			t.Fatalf("unexpected webhook payload: %q", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for alert webhook delivery")
+	}
+}
+
 type fakeInferStream struct {
 	ailoomv1.TunnelService_InferenceStreamServer
 }

@@ -148,9 +148,13 @@
           <div class="panel">
             <div class="panel-header">
               <h3>Alerts</h3>
-              <span id="alert-counts" class="hint">--</span>
+              <div class="action-row">
+                <span id="alert-counts" class="hint">--</span>
+                <button id="open-webhook-modal-btn" class="btn btn-secondary btn-xs">Webhook</button>
+              </div>
             </div>
             <div id="alerts-list" class="item-list alerts-scroll"></div>
+            <div id="alerts-pager" class="pager"></div>
           </div>
         </section>
 
@@ -162,6 +166,7 @@
               <span class="hint">Outbound mTLS gRPC · Local action whitelists are read-only</span>
             </div>
             <div id="nodes-container" class="nodes-list"></div>
+            <div id="nodes-pager" class="pager"></div>
           </div>
           <div class="panel">
             <div class="panel-header">
@@ -183,6 +188,7 @@
               <button id="open-model-modal-btn" class="btn btn-primary">+ Register Model</button>
             </div>
             <div id="models-list" class="item-list"></div>
+            <div id="models-pager" class="pager"></div>
           </div>
         </section>
 
@@ -197,6 +203,7 @@
               <button id="open-deploy-modal-btn" class="btn btn-primary">+ New Deployment</button>
             </div>
             <div id="deployments-list" class="item-list"></div>
+            <div id="deployments-pager" class="pager"></div>
           </div>
         </section>
 
@@ -211,6 +218,7 @@
               <button id="open-svc-modal-btn" class="btn btn-primary">+ New Service</button>
             </div>
             <div id="services-list" class="item-list"></div>
+            <div id="services-pager" class="pager"></div>
           </div>
         </section>
 
@@ -225,6 +233,7 @@
               <button id="open-up-modal-btn" class="btn btn-primary">+ Add Upstream</button>
             </div>
             <div id="upstreams-list" class="item-list"></div>
+            <div id="upstreams-pager" class="pager"></div>
           </div>
         </section>
 
@@ -246,6 +255,7 @@
               </div>
             </div>
             <div id="keys-list" class="item-list"></div>
+            <div id="keys-pager" class="pager"></div>
           </div>
 
           <div class="panel">
@@ -577,6 +587,29 @@
         <div class="dialog-actions">
           <button id="cancel-svc-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
           <button id="save-svc-btn" type="submit" class="btn btn-primary">Save Service</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Alert Webhook Modal -->
+  <div id="webhook-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3>Alert Webhook Notification</h3>
+        <button id="close-webhook-modal-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="webhook-form" class="login-form">
+        <div class="form-row">
+          <label for="webhook-url">Webhook URL (Feishu / DingTalk / WeCom / Slack / HTTP POST; empty = disabled)</label>
+          <input id="webhook-url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+        </div>
+        <div id="webhook-msg" class="hint"></div>
+        <div id="webhook-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="test-webhook-btn" type="button" class="btn btn-secondary">Send Test</button>
+          <button id="cancel-webhook-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="save-webhook-btn" type="submit" class="btn btn-primary">Save</button>
         </div>
       </form>
     </div>

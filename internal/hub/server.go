@@ -32,6 +32,7 @@ const ctxKeyAPIKey ctxKeyType = 1
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	tail   []byte // 仅保留响应末尾最多 8KB，用于提取 OpenAI usage Token 统计而不缓存整段响应
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
@@ -39,9 +40,68 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+func (sr *statusRecorder) Write(p []byte) (int, error) {
+	const maxTail = 8192
+	sr.tail = append(sr.tail, p...)
+	if len(sr.tail) > maxTail {
+		sr.tail = append([]byte(nil), sr.tail[len(sr.tail)-maxTail:]...)
+	}
+	return sr.ResponseWriter.Write(p)
+}
+
 func (sr *statusRecorder) Flush() {
 	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
+	}
+}
+
+// extractUsageTokens 从 OpenAI 非流式 JSON 或流式 SSE 末尾分片中提取 usage.prompt_tokens / completion_tokens / total_tokens。
+func extractUsageTokens(tail []byte) (prompt, completion, total int64) {
+	if len(tail) == 0 || !strings.Contains(string(tail), `"usage"`) {
+		return 0, 0, 0
+	}
+	type usageEnvelope struct {
+		Usage *struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+			TotalTokens      int64 `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	tryParse := func(raw string) bool {
+		var env usageEnvelope
+		if err := json.Unmarshal([]byte(raw), &env); err == nil && env.Usage != nil {
+			prompt = env.Usage.PromptTokens
+			completion = env.Usage.CompletionTokens
+			total = env.Usage.TotalTokens
+			return prompt > 0 || completion > 0 || total > 0
+		}
+		return false
+	}
+	text := string(tail)
+	// 先尝试整段 JSON（非流式）
+	if tryParse(strings.TrimSpace(text)) {
+		return
+	}
+	// 再逆序扫描 SSE data: 行（流式）
+	lines := strings.Split(text, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload != "" && payload != "[DONE]" && tryParse(payload) {
+				return
+			}
+		}
+	}
+	return 0, 0, 0
+}
+
+func isInferencePath(path string) bool {
+	switch path {
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/rerank":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -136,7 +196,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		adminMux = http.NewServeMux()
 	}
 	registry := NewRegistry()
-	alerts := NewAlertManager(store, logger)
+	alerts := NewAlertManager(store, logger, cfg.AlertWebhookURL)
 	s := &Server{
 		cfg:            cfg,
 		creds:          creds,
@@ -172,14 +232,21 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/v1/models", s.handleOpenAIModels)
 	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("/v1/completions", s.handleChatCompletions)
+	mux.HandleFunc("/v1/embeddings", s.handleChatCompletions)
+	mux.HandleFunc("/v1/rerank", s.handleChatCompletions)
 
-	// 控制面路由（Web 管理台与 /api/v1/*）：
+	// 控制面路由（Web 管理台、Prometheus /metrics 与 /api/v1/*）：
 	// 未配置 admin_listen_addr 时复用同一端口；配置后独立到 admin_listen_addr 实现内外网物理隔离。
 	if splitAdmin {
 		adminMux.HandleFunc("/healthz", s.handleHealth)
 		adminMux.HandleFunc("/v1/models", s.handleOpenAIModels)
 		adminMux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+		adminMux.HandleFunc("/v1/completions", s.handleChatCompletions)
+		adminMux.HandleFunc("/v1/embeddings", s.handleChatCompletions)
+		adminMux.HandleFunc("/v1/rerank", s.handleChatCompletions)
 	}
+	adminMux.HandleFunc("/metrics", s.handlePrometheusMetrics)
 	adminMux.HandleFunc("/api/v1/status", s.handleStatus)
 	adminMux.HandleFunc("/api/v1/extensions", s.handleListExtensions)
 	adminMux.HandleFunc("/api/v1/nodes", s.handleListNodes)
@@ -249,10 +316,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			r = r.WithContext(context.WithValue(r.Context(), ctxKeyAPIKey, rec))
-			if path == "/v1/chat/completions" {
+			if isInferencePath(path) {
 				sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 				next.ServeHTTP(sr, r)
-				s.store.RecordAPIKeyUsage(rec.ID, sr.status >= 400)
+				pTok, cTok, tTok := extractUsageTokens(sr.tail)
+				s.store.RecordAPIKeyUsage(rec.ID, sr.status >= 400, pTok, cTok, tTok)
 				return
 			}
 		}

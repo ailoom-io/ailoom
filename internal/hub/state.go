@@ -160,10 +160,13 @@ type APIKeyRecord struct {
 	KeyPrefix       string   `json:"key_prefix"`         // 例如 sk-ailoom-abcd，供 UI 识别
 	KeyLast4        string   `json:"key_last4"`
 	QPSLimit        int      `json:"qps_limit"`
-	AllowedServices []string `json:"allowed_services,omitempty"` // 空 = 允许访问全部服务/模型
-	RequestCount    int64    `json:"request_count,omitempty"`
-	ErrorCount      int64    `json:"error_count,omitempty"`
-	LastUsedAt      string   `json:"last_used_at,omitempty"`
+	AllowedServices  []string `json:"allowed_services,omitempty"` // 空 = 允许访问全部服务/模型
+	RequestCount     int64    `json:"request_count,omitempty"`
+	ErrorCount       int64    `json:"error_count,omitempty"`
+	PromptTokens     int64    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64    `json:"completion_tokens,omitempty"`
+	TotalTokens      int64    `json:"total_tokens,omitempty"`
+	LastUsedAt       string   `json:"last_used_at,omitempty"`
 	Active          bool     `json:"active"`
 	CreatedAt       string   `json:"created_at"`
 }
@@ -215,8 +218,9 @@ type persistentState struct {
 	Services    []UnifiedService        `json:"services,omitempty"`
 	APIKeys     []APIKeyRecord          `json:"api_keys"`
 	Upstreams   []config.UpstreamConfig `json:"upstreams"`
-	Endpoints   []ExternalEndpoint      `json:"endpoints"`
-	Alerts      []Alert                 `json:"alerts"`
+	Endpoints       []ExternalEndpoint      `json:"endpoints"`
+	Alerts          []Alert                 `json:"alerts"`
+	AlertWebhookURL string                  `json:"alert_webhook_url,omitempty"`
 }
 
 // StateStore manages lightweight JSON-persisted management plane state (models,
@@ -533,8 +537,8 @@ func (s *StateStore) CreateAPIKey(name string, qps int, allowedServices []string
 	return cloneAPIKey(rec), secret
 }
 
-// RecordAPIKeyUsage 累加单次推理调用统计，并做 10s 节流落盘以兼顾持久化与高 QPS 性能。
-func (s *StateStore) RecordAPIKeyUsage(id string, failed bool) {
+// RecordAPIKeyUsage 累加单次推理调用统计与 Token 消耗，并做 10s 节流落盘以兼顾持久化与高 QPS 性能。
+func (s *StateStore) RecordAPIKeyUsage(id string, failed bool, promptTokens, completionTokens, totalTokens int64) {
 	if id == "" {
 		return
 	}
@@ -547,6 +551,17 @@ func (s *StateStore) RecordAPIKeyUsage(id string, failed bool) {
 		s.state.APIKeys[i].RequestCount++
 		if failed {
 			s.state.APIKeys[i].ErrorCount++
+		}
+		if promptTokens > 0 {
+			s.state.APIKeys[i].PromptTokens += promptTokens
+		}
+		if completionTokens > 0 {
+			s.state.APIKeys[i].CompletionTokens += completionTokens
+		}
+		if totalTokens > 0 {
+			s.state.APIKeys[i].TotalTokens += totalTokens
+		} else if promptTokens+completionTokens > 0 {
+			s.state.APIKeys[i].TotalTokens += promptTokens + completionTokens
 		}
 		now := time.Now().UTC()
 		s.state.APIKeys[i].LastUsedAt = now.Format(time.RFC3339)
@@ -780,6 +795,19 @@ func (s *StateStore) DeleteService(id string) bool {
 		}
 	}
 	return false
+}
+
+func (s *StateStore) GetAlertWebhookURL() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.AlertWebhookURL
+}
+
+func (s *StateStore) SetAlertWebhookURL(rawURL string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.AlertWebhookURL = strings.TrimSpace(rawURL)
+	s.saveLocked()
 }
 
 func (s *StateStore) ListAlerts() []Alert {
