@@ -166,11 +166,6 @@ export function renderNodes(nodes) {
         const chip = document.createElement("div");
         chip.className = "action-chip";
         const params = act.param_names || [];
-        const tip = [
-          act.description || act.name,
-          params.length ? `Params: ${params.join(", ")}` : "No params",
-        ].join(" · ");
-        chip.setAttribute("data-tooltip", tip);
 
         const runBtn = document.createElement("button");
         runBtn.type = "button";
