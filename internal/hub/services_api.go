@@ -18,6 +18,31 @@ type serviceWithHealth struct {
 	TotalTargets     int    `json:"total_targets"`
 }
 
+// nodeTargetCandidates 检查指定节点是否在线且存在状态为 ready、承载 targetModel 的推理实例。
+func (s *Server) nodeTargetCandidates(nodeID, targetModel string) []Candidate {
+	sess, ok := s.registry.Get(nodeID)
+	if !ok || !sess.HasInferenceStream() {
+		return nil
+	}
+	info := sess.Info()
+	cands := make([]Candidate, 0, len(info.Models))
+	for _, m := range info.Models {
+		if !m.Ready() {
+			continue
+		}
+		if targetModel != "" && !m.ServesModel(targetModel) {
+			continue
+		}
+		cands = append(cands, Candidate{
+			NodeID:     nodeID,
+			InstanceID: instanceIDOf(nodeID, m),
+			Session:    sess,
+			Weight:     100,
+		})
+	}
+	return cands
+}
+
 func (s *Server) isTargetAvailable(svcName string, t ServiceTarget) bool {
 	targetModel := t.TargetModel
 	if targetModel == "" {
@@ -26,8 +51,7 @@ func (s *Server) isTargetAvailable(svcName string, t ServiceTarget) bool {
 	switch t.Type {
 	case "node":
 		if t.TargetID != "" {
-			sess, ok := s.registry.Get(t.TargetID)
-			return ok && sess.HasInferenceStream()
+			return len(s.nodeTargetCandidates(t.TargetID, targetModel)) > 0
 		}
 		return len(s.registry.FindCandidates(targetModel, s.routeOptions(targetModel))) > 0
 	case "deployment":
@@ -304,14 +328,12 @@ func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, s
 		case "node":
 			var cands []Candidate
 			if t.TargetID != "" {
-				if sess, ok := s.registry.Get(t.TargetID); ok && sess.HasInferenceStream() {
-					cands = []Candidate{{NodeID: t.TargetID, Session: sess}}
-				}
+				cands = s.nodeTargetCandidates(t.TargetID, targetModel)
 			} else {
 				cands = s.registry.FindCandidates(targetModel, s.routeOptions(targetModel))
 			}
 			if len(cands) == 0 {
-				lastErr = fmt.Sprintf("no online compute node for %q", targetModel)
+				lastErr = fmt.Sprintf("no ready model %q on compute node %q", targetModel, t.TargetID)
 				continue
 			}
 			written, errMsg := s.forwardNodeCandidates(w, r, targetModel, reqBody, cands)

@@ -12,7 +12,6 @@ export const state = {
   upstreams: [],
   keys: [],
   alertsData: { alerts: [], counts: {} },
-  activeLoginTab: "admin",
   activeModelTab: "url",
   editingServiceID: "",
   editingUpstreamID: "",

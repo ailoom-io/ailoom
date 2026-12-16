@@ -23,7 +23,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 type ctxKeyType int
 
@@ -628,7 +628,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	totalGPUs := 0
 	for _, n := range nodes {
 		for _, m := range n.Models {
-			totalModels += len(m.AllModels())
+			if m.Ready() {
+				totalModels += len(m.AllModels())
+			}
 		}
 		totalGPUs += len(n.GPUs)
 	}
@@ -761,6 +763,9 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, node := range s.registry.List() {
 		for _, m := range node.Models {
+			if !m.Ready() {
+				continue
+			}
 			// owned_by 指向实例，便于调用方辨别同模型的多实例
 			owner := "edge:" + node.NodeID
 			if m.InstanceID != "" {

@@ -2,35 +2,17 @@ import { $ } from "./dom.js";
 import { apiFetch, setToken } from "./api.js";
 import { state, triggerAuthCheck } from "./state.js";
 
-export function setLoginTab(tab) {
-  state.activeLoginTab = tab === "key" ? "key" : "admin";
-  document.querySelectorAll(".login-tab[data-auth-tab]").forEach((btn) => {
-    const active = btn.dataset.authTab === state.activeLoginTab;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  $("login-pane-admin").classList.toggle("hidden", state.activeLoginTab !== "admin");
-  $("login-pane-key").classList.toggle("hidden", state.activeLoginTab !== "key");
-  $("login-err").textContent = "";
-  const target = state.activeLoginTab === "key" ? $("login-key") : $("login-user");
-  if (target && !$("login-page").classList.contains("hidden")) {
-    target.focus();
-  }
-}
-
 export function showLoginPage(auth) {
   $("app-shell").classList.add("hidden");
   $("login-page").classList.remove("hidden");
   $("password-change-box").classList.add("hidden");
   $("login-auth-box").classList.remove("hidden");
+  $("login-err").textContent = "";
   if (auth && auth.security_mode) {
     $("login-security-badge").textContent = auth.security_mode.toUpperCase();
   }
-  if (auth && auth.admin_login === false) {
-    setLoginTab("key");
-  } else {
-    setLoginTab(state.activeLoginTab);
-  }
+  const userInput = $("login-user");
+  if (userInput) userInput.focus();
 }
 
 export function showPasswordChangePage(auth) {
@@ -63,10 +45,6 @@ export async function performLogout() {
 }
 
 export function initAuthEvents() {
-  document.querySelectorAll(".login-tab[data-auth-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => setLoginTab(btn.dataset.authTab));
-  });
-
   $("logout-btn").addEventListener("click", performLogout);
   $("pw-logout-btn").addEventListener("click", performLogout);
 
@@ -117,16 +95,10 @@ export function initAuthEvents() {
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("login-err").textContent = "";
-    const payload =
-      state.activeLoginTab === "key"
-        ? { api_key: $("login-key").value.trim() }
-        : { username: $("login-user").value.trim(), password: $("login-pass").value };
+    const username = $("login-user").value.trim();
+    const password = $("login-pass").value;
 
-    if (state.activeLoginTab === "key" && !payload.api_key) {
-      $("login-err").textContent = "Please enter a root API Key";
-      return;
-    }
-    if (state.activeLoginTab === "admin" && (!payload.username || !payload.password)) {
+    if (!username || !password) {
       $("login-err").textContent = "Please enter username and password";
       return;
     }
@@ -138,7 +110,7 @@ export function initAuthEvents() {
       const res = await fetch("/api/v1/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ username, password }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -147,7 +119,6 @@ export function initAuthEvents() {
       }
       setToken(data.token);
       $("login-pass").value = "";
-      $("login-key").value = "";
       await triggerAuthCheck();
     } catch (err) {
       $("login-err").textContent = "Network error: " + err.message;

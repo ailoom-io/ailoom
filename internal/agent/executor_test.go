@@ -549,3 +549,32 @@ func TestDockerAndK8sExecutorReconcileSurvivingWorkloads(t *testing.T) {
 		t.Fatal("expected k8s reconcile to restart port-forward")
 	}
 }
+
+func TestLocalAIProxyRefreshMarksDownBackendsUnhealthyAndClearsModels(t *testing.T) {
+	// 1. Auto-discover backend (e.g. LM Studio) returns 1 model while up, then goes down.
+	lmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"google/gemma-4-12b"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	proxy := NewLocalAIProxy("edge-gpu-01", []config.AIBackendConfig{
+		{Name: "lmstudio-local", Engine: "lmstudio", Endpoint: lmSrv.URL, MaxConcurrency: 4},
+	})
+
+	proxy.RefreshDiscoveredModels(context.Background())
+	descs := proxy.Descriptors()
+	if len(descs) != 1 || descs[0].Status != "ready" || len(descs[0].Models) != 1 || descs[0].Models[0] != "google/gemma-4-12b" {
+		t.Fatalf("expected ready lmstudio with gemma-4-12b, got %+v", descs)
+	}
+
+	// Stop LM Studio -> next refresh must mark unhealthy and clear discovered models.
+	lmSrv.Close()
+	proxy.RefreshDiscoveredModels(context.Background())
+	descs = proxy.Descriptors()
+	if len(descs) != 1 || descs[0].Status != "unhealthy" || len(descs[0].Models) != 0 || descs[0].ModelId != "" {
+		t.Fatalf("expected unhealthy lmstudio with 0 models after stop, got %+v", descs)
+	}
+}

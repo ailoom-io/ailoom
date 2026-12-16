@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -30,13 +32,25 @@ type backendInstance struct {
 	status           string // ready | unhealthy
 	lastErr          string
 	retryAfter       time.Time
+	probed           bool
 	discoveredModels []string
 }
 
 func (i *backendInstance) currentModels() []string {
 	i.mu.RLock()
 	discovered := i.discoveredModels
+	probed := i.probed
 	i.mu.RUnlock()
+	if i.autoDiscover {
+		if len(discovered) > 0 {
+			out := make([]string, len(discovered))
+			copy(out, discovered)
+			return out
+		}
+		if probed {
+			return nil
+		}
+	}
 	if len(discovered) > 0 {
 		out := make([]string, len(discovered))
 		copy(out, discovered)
@@ -61,9 +75,13 @@ func (i *backendInstance) snapshot() *ailoomv1.ModelDescriptor {
 	if status == "" {
 		status = "ready"
 	}
+	primaryModel := ""
+	if len(models) > 0 {
+		primaryModel = models[0]
+	}
 
 	return &ailoomv1.ModelDescriptor{
-		ModelId:        models[0],
+		ModelId:        primaryModel,
 		Backend:        engine,
 		Status:         status,
 		InstanceId:     i.id,
@@ -146,7 +164,7 @@ func newNodeInstance(nodeID string, b config.AIBackendConfig) *backendInstance {
 		limit = 4
 	}
 	eng := strings.ToLower(strings.TrimSpace(b.Engine))
-	autoDiscover := len(b.Models) == 0 && (eng == "lmstudio" || eng == "ollama" || eng == "vllm")
+	autoDiscover := len(b.Models) == 0 && (eng == "lmstudio" || eng == "ollama" || eng == "vllm" || eng == "llama_cpp" || eng == "llamacpp")
 	return &backendInstance{
 		id:           b.InstanceID(nodeID),
 		cfg:          b,
@@ -155,34 +173,57 @@ func newNodeInstance(nodeID string, b config.AIBackendConfig) *backendInstance {
 	}
 }
 
-// RefreshDiscoveredModels 为未手写 models 的本地推理后端（如 LM Studio http://127.0.0.1:1234）
-// 探测 /v1/models，实时同步当前已加载模型到内存路由表与心跳快照。
+// RefreshDiscoveredModels 在连接注册与每次心跳时对本机所有推理实例做轻量健康探活：
+//   - 自动发现实例（LM Studio / Ollama / vLLM / llama.cpp 且未手写 models）：请求 GET /v1/models，
+//     不可达时标为 unhealthy 并清空已发现模型；可达时标为 ready 并同步当前实际加载的模型清单；
+//   - 静态配置或部署容器实例（已声明 models）：做 1s 本机回环 TCP 端口探测，进程/容器未启动时标为 unhealthy，恢复后回到 ready。
 func (p *LocalAIProxy) RefreshDiscoveredModels(ctx context.Context) {
 	p.mu.RLock()
-	targets := make([]*backendInstance, 0, len(p.instances))
-	for _, inst := range p.instances {
-		if inst.autoDiscover {
-			targets = append(targets, inst)
-		}
-	}
+	targets := make([]*backendInstance, len(p.instances))
+	copy(targets, p.instances)
 	p.mu.RUnlock()
 	if len(targets) == 0 {
 		return
 	}
 
 	probeClient := &http.Client{Timeout: 2 * time.Second}
-	updatedAny := false
+	modelsChanged := false
 	for _, inst := range targets {
+		if !inst.autoDiscover {
+			if err := probeTCPReachable(ctx, inst.cfg.Endpoint); err != nil {
+				inst.markUnhealthy(err)
+			} else {
+				inst.markHealthy()
+			}
+			continue
+		}
+
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		url := strings.TrimRight(inst.cfg.Endpoint, "/") + "/v1/models"
-		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
+		probeURL := strings.TrimRight(inst.cfg.Endpoint, "/") + "/v1/models"
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
 		if err != nil {
 			cancel()
+			inst.markUnhealthy(err)
+			inst.mu.Lock()
+			inst.probed = true
+			if len(inst.discoveredModels) > 0 {
+				inst.discoveredModels = nil
+				modelsChanged = true
+			}
+			inst.mu.Unlock()
 			continue
 		}
 		resp, err := probeClient.Do(req)
 		cancel()
 		if err != nil {
+			inst.markUnhealthy(err)
+			inst.mu.Lock()
+			inst.probed = true
+			if len(inst.discoveredModels) > 0 {
+				inst.discoveredModels = nil
+				modelsChanged = true
+			}
+			inst.mu.Unlock()
 			continue
 		}
 		var payload struct {
@@ -190,9 +231,10 @@ func (p *LocalAIProxy) RefreshDiscoveredModels(ctx context.Context) {
 				ID string `json:"id"`
 			} `json:"data"`
 		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		statusOK := resp.StatusCode >= 200 && resp.StatusCode < 300
+		models := make([]string, 0)
+		if statusOK {
 			if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err == nil {
-				models := make([]string, 0, len(payload.Data))
 				seen := make(map[string]struct{}, len(payload.Data))
 				for _, m := range payload.Data {
 					id := strings.TrimSpace(m.ID)
@@ -205,17 +247,22 @@ func (p *LocalAIProxy) RefreshDiscoveredModels(ctx context.Context) {
 					seen[id] = struct{}{}
 					models = append(models, id)
 				}
-				if len(models) > 0 {
-					inst.mu.Lock()
-					inst.discoveredModels = models
-					inst.mu.Unlock()
-					updatedAny = true
-				}
 			}
+			inst.markHealthy()
+		} else {
+			inst.markUnhealthy(fmt.Errorf("probe /v1/models returned HTTP %d", resp.StatusCode))
 		}
 		_ = resp.Body.Close()
+
+		inst.mu.Lock()
+		inst.probed = true
+		if !sameStringSlice(inst.discoveredModels, models) {
+			inst.discoveredModels = models
+			modelsChanged = true
+		}
+		inst.mu.Unlock()
 	}
-	if !updatedAny {
+	if !modelsChanged {
 		return
 	}
 	p.mu.Lock()
@@ -227,6 +274,40 @@ func (p *LocalAIProxy) RefreshDiscoveredModels(ctx context.Context) {
 		}
 	}
 	p.byModel = byModel
+}
+
+func probeTCPReachable(ctx context.Context, rawEndpoint string) error {
+	u, err := url.Parse(strings.TrimSpace(rawEndpoint))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid endpoint %q", rawEndpoint)
+	}
+	hostPort := u.Host
+	if _, _, err := net.SplitHostPort(hostPort); err != nil {
+		if u.Scheme == "https" {
+			hostPort = net.JoinHostPort(u.Hostname(), "443")
+		} else {
+			hostPort = net.JoinHostPort(u.Hostname(), "80")
+		}
+	}
+	dialer := &net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", hostPort)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // AddInstance 在运行时注册一个推理实例（部署成功后调用）。

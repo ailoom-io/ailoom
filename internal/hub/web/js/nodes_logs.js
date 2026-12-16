@@ -82,7 +82,7 @@ export function renderNodes(nodes) {
       node.models.forEach((m) => {
         const item = document.createElement("div");
         item.className = "gpu-item";
-        const models = (m.models && m.models.length ? m.models : [m.model_id]).join(", ");
+        const models = (m.models && m.models.length ? m.models : (m.model_id ? [m.model_id] : ["(none)"])).join(", ");
         const status = m.status || "ready";
         const inst = m.instance_id || `${node.node_id}/${m.model_id}`;
         const head = document.createElement("div");

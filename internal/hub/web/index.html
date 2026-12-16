@@ -17,28 +17,14 @@
       </div>
 
       <div id="login-auth-box" class="login-box">
-        <div class="login-tabs" role="tablist">
-          <button type="button" class="login-tab active" data-auth-tab="admin" role="tab" aria-selected="true">Admin Account</button>
-          <button type="button" class="login-tab" data-auth-tab="key" role="tab" aria-selected="false">API Key</button>
-        </div>
-
         <form id="login-form" class="login-form" autocomplete="on">
-          <div id="login-pane-admin" class="login-pane">
-            <div class="form-row">
-              <label for="login-user">Username</label>
-              <input id="login-user" name="username" autocomplete="username" placeholder="admin" />
-            </div>
-            <div class="form-row">
-              <label for="login-pass">Password</label>
-              <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Enter password" />
-            </div>
+          <div class="form-row">
+            <label for="login-user">Username</label>
+            <input id="login-user" name="username" autocomplete="username" placeholder="admin" />
           </div>
-
-          <div id="login-pane-key" class="login-pane hidden">
-            <div class="form-row">
-              <label for="login-key">API Key (Bearer Token)</label>
-              <input id="login-key" name="api_key" type="password" autocomplete="off" placeholder="sk-ailoom-..." />
-            </div>
+          <div class="form-row">
+            <label for="login-pass">Password</label>
+            <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Enter password" />
           </div>
 
           <div id="login-err" class="err-text"></div>

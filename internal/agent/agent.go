@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	Version           = "0.1.0"
+	Version           = "0.2.0"
 	nodeIDMetadataKey = "x-ailoom-node-id"
 	BuiltinLogsAction = "__ailoom_logs"
 	// deployedInstanceConcurrency 是 Hub 下发部署出来的实例的并发上限：

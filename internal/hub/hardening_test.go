@@ -774,3 +774,54 @@ func TestUnifiedUpstreamsMigrationAndEmbeddedESModules(t *testing.T) {
 		}
 	}
 }
+
+func TestUnifiedServiceHealthRequiresReadyModelInstanceOnNode(t *testing.T) {
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+
+	// Register online node whose lmstudio-local instance is unhealthy (LM Studio not started).
+	sess := srv.registry.RegisterControl(protocol.NodeInfo{
+		NodeID:       "edge-gpu-01",
+		Role:         "cloud",
+		Capabilities: []string{"infer", "deploy"},
+		Models: []protocol.ModelDescriptor{
+			{InstanceID: "edge-gpu-01/lmstudio-local", Engine: "lmstudio", Status: "unhealthy"},
+		},
+	}, nil)
+	sess.SetInferenceStream(&fakeInferStream{})
+
+	svc := srv.store.SaveService(UnifiedService{
+		Name:    "gemma4",
+		Enabled: true,
+		Targets: []ServiceTarget{
+			{Type: "node", TargetID: "edge-gpu-01", TargetModel: "google/gemma-4-12b", Priority: 1, Weight: 100},
+		},
+	})
+
+	// 1. Node online but LM Studio down -> service must be unavailable (0/1).
+	h1 := srv.evaluateServiceHealth(svc)
+	if h1.Health != "unavailable" || h1.AvailableTargets != 0 {
+		t.Fatalf("expected unavailable (0/1) when LM Studio is down, got %+v", h1)
+	}
+
+	// 2. LM Studio starts and loads google/gemma-4-12b -> service becomes healthy (1/1).
+	sess.UpdateHeartbeat(nil, []protocol.ModelDescriptor{
+		{
+			InstanceID: "edge-gpu-01/lmstudio-local",
+			Engine:     "lmstudio",
+			ModelID:    "google/gemma-4-12b",
+			Models:     []string{"google/gemma-4-12b"},
+			Status:     "ready",
+		},
+	})
+	h2 := srv.evaluateServiceHealth(svc)
+	if h2.Health != "healthy" || h2.AvailableTargets != 1 {
+		t.Fatalf("expected healthy (1/1) once LM Studio loads model, got %+v", h2)
+	}
+}
