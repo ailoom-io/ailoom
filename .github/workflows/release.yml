@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Cross-Compile & Package Release Archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          build_target() {
+            local goos="$1"
+            local goarch="$2"
+            local label="${goos}-${goarch}"
+            local ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+
+            local stage="dist/${label}"
+            rm -rf "$stage"
+            mkdir -p "${stage}/configs"
+
+            echo "==> Building ${TAG} for ${label}..."
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags="-s -w" -o "${stage}/ailoom-hub${ext}" ./cmd/ailoom-hub
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags="-s -w" -o "${stage}/ailoom-agent${ext}" ./cmd/ailoom-agent
+
+            cp configs/hub.example.json "${stage}/configs/"
+            cp configs/agent.example.json "${stage}/configs/"
+            cp LICENSE README.md "${stage}/"
+
+            if [ "$goos" = "linux" ]; then
+              mkdir -p "${stage}/deploy/systemd"
+              cp deploy/systemd/ailoom-hub.service deploy/systemd/ailoom-agent.service "${stage}/deploy/systemd/"
+            fi
+
+            if [ "$goos" = "windows" ]; then
+              (cd dist && zip -rq "ailoom-${TAG}-${label}.zip" "${label}")
+            else
+              tar -czf "dist/ailoom-${TAG}-${label}.tar.gz" -C dist "${label}"
+            fi
+          }
+
+          build_target linux amd64
+          build_target linux arm64
+          build_target windows amd64
+          build_target darwin arm64
+
+          (cd dist && sha256sum ailoom-${TAG}-*.tar.gz ailoom-${TAG}-*.zip > checksums.txt)
+          ls -lh dist/ailoom-${TAG}-* dist/checksums.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            dist/ailoom-${TAG}-*.tar.gz \
+            dist/ailoom-${TAG}-*.zip \
+            dist/checksums.txt \
+            --title "AILoom ${TAG}" \
+            --generate-notes
