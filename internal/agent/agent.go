@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	Version           = "0.2.5"
+	Version           = "0.2.6"
 	nodeIDMetadataKey = "x-ailoom-node-id"
 	BuiltinLogsAction = "__ailoom_logs"
 	// deployedInstanceConcurrency 是 Hub 下发部署出来的实例的并发上限：
@@ -31,13 +31,15 @@ const (
 )
 
 type Agent struct {
-	cfg       *config.AgentConfig
-	creds     credentials.TransportCredentials
-	executor  *SafeExecutor
-	proxy     *LocalAIProxy
-	deployer  *Deployer
-	collector telemetry.Collector
-	logger    *logging.Logger
+	cfg           *config.AgentConfig
+	credsMu       sync.RWMutex
+	creds         credentials.TransportCredentials
+	certRenewLead time.Duration
+	executor      *SafeExecutor
+	proxy         *LocalAIProxy
+	deployer      *Deployer
+	collector     telemetry.Collector
+	logger        *logging.Logger
 
 	telMu        sync.Mutex
 	lastTelErr   string
@@ -121,8 +123,12 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) connectAndServe(ctx context.Context) error {
+	a.credsMu.RLock()
+	creds := a.creds
+	a.credsMu.RUnlock()
+
 	dialOpts := []grpc.DialOption{
-		grpc.WithTransportCredentials(a.creds),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                20 * time.Second,
 			Timeout:             10 * time.Second,
@@ -216,6 +222,38 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				if !sendHeartbeat() {
 					return
 				}
+			}
+		}
+	}()
+
+	// Background mTLS client certificate auto-renewal (renews when <30d remaining and triggers seamless reconnect).
+	go func() {
+		check := func() {
+			renewed, rerr := a.maybeRenewCert(sessionCtx, conn)
+			if rerr != nil {
+				a.logger.Warnf("certificate auto-renewal check failed: %v", rerr)
+				return
+			}
+			if renewed {
+				cancelSession()
+			}
+		}
+		initTimer := time.NewTimer(250 * time.Millisecond)
+		defer initTimer.Stop()
+		select {
+		case <-sessionCtx.Done():
+			return
+		case <-initTimer.C:
+			check()
+		}
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessionCtx.Done():
+				return
+			case <-ticker.C:
+				check()
 			}
 		}
 	}()

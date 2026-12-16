@@ -32,6 +32,14 @@ type UserRecord struct {
 	UpdatedAt          string `json:"updated_at"`
 }
 
+// AdminSessionRecord 持久化管理员登录会话（仅保存 token 的 SHA-256 哈希，Hub 重启后免重新登录）。
+type AdminSessionRecord struct {
+	TokenHash string `json:"token_hash"`
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	ExpiresAt string `json:"expires_at"`
+}
+
 // APIKeyRecord 只保存 Key 的哈希与展示片段，明文 secret 只在创建响应里出现一次。
 type APIKeyRecord struct {
 	ID               string   `json:"id"`
@@ -537,4 +545,79 @@ func (s *StateStore) UpdateUserPassword(username, newPassword string) error {
 		}
 	}
 	return fmt.Errorf("user %q not found", username)
+}
+
+func (s *StateStore) SaveAdminSession(tokenHash, username, role string, expiresAt time.Time) {
+	if tokenHash == "" {
+		return
+	}
+	rec := AdminSessionRecord{
+		TokenHash: tokenHash,
+		Username:  username,
+		Role:      role,
+		ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.AdminSessions {
+		if s.state.AdminSessions[i].TokenHash == tokenHash {
+			s.state.AdminSessions[i] = rec
+			s.saveLocked()
+			return
+		}
+	}
+	s.state.AdminSessions = append(s.state.AdminSessions, rec)
+	s.saveLocked()
+}
+
+func (s *StateStore) FindAdminSession(tokenHash string) (AdminSessionRecord, bool) {
+	if tokenHash == "" {
+		return AdminSessionRecord{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, rec := range s.state.AdminSessions {
+		if subtle.ConstantTimeCompare([]byte(rec.TokenHash), []byte(tokenHash)) != 1 {
+			continue
+		}
+		if exp, err := time.Parse(time.RFC3339, rec.ExpiresAt); err == nil && now.Before(exp) {
+			return rec, true
+		}
+		return AdminSessionRecord{}, false
+	}
+	return AdminSessionRecord{}, false
+}
+
+func (s *StateStore) DeleteAdminSession(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.AdminSessions {
+		if s.state.AdminSessions[i].TokenHash == tokenHash {
+			s.state.AdminSessions = append(s.state.AdminSessions[:i], s.state.AdminSessions[i+1:]...)
+			s.saveLocked()
+			return
+		}
+	}
+}
+
+func (s *StateStore) PruneExpiredAdminSessions(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.state.AdminSessions[:0]
+	changed := false
+	for _, rec := range s.state.AdminSessions {
+		if exp, err := time.Parse(time.RFC3339, rec.ExpiresAt); err == nil && now.UTC().Before(exp) {
+			kept = append(kept, rec)
+		} else {
+			changed = true
+		}
+	}
+	if changed {
+		s.state.AdminSessions = kept
+		s.saveLocked()
+	}
 }

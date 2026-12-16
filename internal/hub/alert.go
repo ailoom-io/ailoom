@@ -21,6 +21,7 @@ const (
 	AlertGPUOverload  = "gpu_overload"  // GPU 利用率持续过载
 	AlertDeployFailed = "deploy_failed" // 部署失败
 	AlertLatencySLA   = "latency_sla"   // 推理时延 P95 超 SLA
+	AlertCertExpiring = "cert_expiring" // 节点 mTLS 证书即将过期
 )
 
 // Alert 是去重后的一条告警。同一 (category, target) 未解决前只会有一条记录，

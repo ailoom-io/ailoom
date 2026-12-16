@@ -134,13 +134,15 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := "sess-" + longRandToken()
+	expiresAt := time.Now().Add(24 * time.Hour)
 	s.sessMu.Lock()
 	s.adminSessions[token] = adminSession{
 		Username:  user.Username,
 		Role:      user.Role,
-		ExpiresAt: time.Now().Add(24 * time.Hour),
+		ExpiresAt: expiresAt,
 	}
 	s.sessMu.Unlock()
+	s.store.SaveAdminSession(HashAPIKey(token), user.Username, user.Role, expiresAt)
 
 	s.logger.Infof("admin logged in user=%q from %s", user.Username, r.RemoteAddr)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -208,6 +210,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		s.sessMu.Lock()
 		delete(s.adminSessions, token)
 		s.sessMu.Unlock()
+		s.store.DeleteAdminSession(HashAPIKey(token))
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }

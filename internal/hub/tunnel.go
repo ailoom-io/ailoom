@@ -54,6 +54,7 @@ func (t *tunnelService) verifyPeerNodeCert(ctx context.Context, nodeID string) (
 		t.hub.logger.Warnf("rejected revoked node certificate: node=%q serial=%s", nodeID, serialHex)
 		return "", status.Errorf(codes.PermissionDenied, "client certificate for node %q has been revoked", nodeID)
 	}
+	checkCertExpiryAlert(t.hub.alerts, nodeID, cert)
 	return serialHex, nil
 }
 
@@ -141,6 +142,8 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 	for {
 		var frame *ailoomv1.AgentControlFrame
 		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
 		case <-sess.Kicked():
 			return status.Errorf(codes.PermissionDenied, "node %q session revoked by administrator", info.NodeID)
 		case res := <-recvCh:
@@ -232,6 +235,8 @@ func (t *tunnelService) InferenceStream(stream ailoomv1.TunnelService_InferenceS
 
 	for {
 		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
 		case <-sess.Kicked():
 			return status.Errorf(codes.PermissionDenied, "node %q session revoked by administrator", nodeID)
 		case res := <-recvCh:

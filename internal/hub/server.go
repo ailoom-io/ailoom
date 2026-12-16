@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-const Version = "0.2.5"
+const Version = "0.2.6"
 
 type ctxKeyType int
 
@@ -268,6 +268,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	}
 	s.grpcSrv = grpc.NewServer(grpcOpts...)
 	ailoomv1.RegisterTunnelServiceServer(s.grpcSrv, &tunnelService{hub: s})
+	s.grpcSrv.RegisterService(&certServiceDesc, &certRenewService{hub: s})
 
 	// 数据面路由（推理出口）始终挂在 http_listen_addr 上。
 	mux.HandleFunc("/healthz", s.handleHealth)
@@ -517,10 +518,27 @@ func (s *Server) lookupAdminSession(token string) (adminSession, bool) {
 	s.sessMu.RLock()
 	sess, ok := s.adminSessions[token]
 	s.sessMu.RUnlock()
-	if !ok || !time.Now().Before(sess.ExpiresAt) {
+	if ok {
+		if time.Now().Before(sess.ExpiresAt) {
+			return sess, true
+		}
 		return adminSession{}, false
 	}
-	return sess, true
+	// 内存未命中时查持久化存储（支持 Hub 重启后免重新登录）
+	if rec, found := s.store.FindAdminSession(HashAPIKey(token)); found {
+		if exp, err := time.Parse(time.RFC3339, rec.ExpiresAt); err == nil && time.Now().Before(exp) {
+			loaded := adminSession{
+				Username:  rec.Username,
+				Role:      rec.Role,
+				ExpiresAt: exp,
+			}
+			s.sessMu.Lock()
+			s.adminSessions[token] = loaded
+			s.sessMu.Unlock()
+			return loaded, true
+		}
+	}
+	return adminSession{}, false
 }
 
 func (s *Server) isStaticRootAPIKey(candidate string) bool {
@@ -760,6 +778,7 @@ func (s *Server) pruneExpiredSessions(now time.Time) {
 		}
 	}
 	s.sessMu.Unlock()
+	s.store.PruneExpiredAdminSessions(now)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

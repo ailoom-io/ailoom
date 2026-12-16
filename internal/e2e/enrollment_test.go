@@ -2,7 +2,9 @@ package e2e
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"net"
 	"net/http"
 	"os"
@@ -61,8 +63,15 @@ func TestNodeEnrollmentTokenAndMTLSJoin(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = srv.Run(ctx) }()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-srvDone
+	}()
 
 	var httpAddr string
 	deadline := time.Now().Add(5 * time.Second)
@@ -240,5 +249,104 @@ func TestNodeEnrollmentTokenAndMTLSJoin(t *testing.T) {
 	}
 	if !kicked {
 		t.Fatalf("revoked node was not disconnected from Hub within timeout")
+	}
+}
+
+func TestAgentAutoRenewShortLivedCert(t *testing.T) {
+	tmpDir := t.TempDir()
+	ca, err := security.GenerateSelfSignedCA("AILoom Renew Test CA", 400*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubCert, err := security.IssueLeafCert(ca, "localhost", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")}, true, 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Issue a short-lived agent cert (2h remaining < 30d lead time) to trigger immediate auto-renewal
+	agentCert, err := security.IssueLeafCert(ca, "renew-gpu-01", nil, nil, false, 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(name string, data []byte) string {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	caCertPath := write("ca.crt", ca.CertPEM)
+	caKeyPath := write("ca.key", ca.KeyPEM)
+	hubCertPath := write("hub.crt", hubCert.CertPEM)
+	hubKeyPath := write("hub.key", hubCert.KeyPEM)
+	agentCertPath := write("agent.crt", agentCert.CertPEM)
+	agentKeyPath := write("agent.key", agentCert.KeyPEM)
+
+	srv, err := hub.New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		DBFile:         filepath.Join(tmpDir, "renew.db"),
+		TLS: security.Config{
+			Mode:              security.ModeTLS,
+			CACertFile:        caCertPath,
+			CAKeyFile:         caKeyPath,
+			CertFile:          hubCertPath,
+			KeyFile:           hubKeyPath,
+			RequireClientCert: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-srvDone
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.GRPCAddr() == "" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	ag, err := agent.New(&config.AgentConfig{
+		NodeID:  "renew-gpu-01",
+		HubAddr: srv.GRPCAddr(),
+		TLS: security.Config{
+			Mode:       security.ModeTLS,
+			CACertFile: caCertPath,
+			CertFile:   agentCertPath,
+			KeyFile:    agentKeyPath,
+			ServerName: "localhost",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = ag.Run(ctx) }()
+
+	// Poll on-disk agent.crt until its NotAfter jumps beyond 300 days
+	renewed := false
+	renewDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(renewDeadline) {
+		if raw, err := os.ReadFile(agentCertPath); err == nil {
+			if blk, _ := pem.Decode(raw); blk != nil {
+				if parsed, err := x509.ParseCertificate(blk.Bytes); err == nil {
+					if time.Until(parsed.NotAfter) > 300*24*time.Hour {
+						renewed = true
+						break
+					}
+				}
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !renewed {
+		t.Fatalf("expected agent.crt to be auto-renewed to ~365d validity within timeout")
 	}
 }

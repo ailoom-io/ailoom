@@ -22,6 +22,10 @@ type Store interface {
 	FindUser(username string) (UserRecord, bool)
 	VerifyUserPassword(username, password string) (UserRecord, bool)
 	UpdateUserPassword(username, newPassword string) error
+	SaveAdminSession(tokenHash, username, role string, expiresAt time.Time)
+	FindAdminSession(tokenHash string) (AdminSessionRecord, bool)
+	DeleteAdminSession(tokenHash string)
+	PruneExpiredAdminSessions(now time.Time)
 
 	// Dynamic Gateway API Keys
 	ListAPIKeys() []APIKeyRecord
@@ -82,8 +86,9 @@ type Store interface {
 var _ Store = (*StateStore)(nil)
 
 type persistentState struct {
-	Users           []UserRecord            `json:"users,omitempty"`
-	Models          []RegisteredModel       `json:"models"`
+	Users            []UserRecord            `json:"users,omitempty"`
+	AdminSessions    []AdminSessionRecord    `json:"admin_sessions,omitempty"`
+	Models           []RegisteredModel       `json:"models"`
 	Deployments     []ServiceDeployment     `json:"deployments"`
 	Services        []UnifiedService        `json:"services,omitempty"`
 	APIKeys          []APIKeyRecord          `json:"api_keys"`

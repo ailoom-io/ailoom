@@ -264,3 +264,66 @@ func TestStreamIncludeUsageAutoInjectedAndAccounted(t *testing.T) {
 		t.Fatalf("expected 429 on 2nd stream call after SSE token quota exceeded, got %d", code)
 	}
 }
+
+func TestAdminSessionPersistsAcrossHubRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "session-persist.db")
+
+	startHub := func() (*Server, context.CancelFunc, string) {
+		srv, err := New(&config.HubConfig{
+			GRPCListenAddr: "127.0.0.1:0",
+			HTTPListenAddr: "127.0.0.1:0",
+			DBFile:         dbPath,
+			TLS:            security.Config{Mode: security.ModeInsecure},
+			Auth:           config.AuthConfig{AdminUsername: "admin", AdminPassword: "StrongPassword!123"},
+		})
+		if err != nil {
+			t.Fatalf("new hub: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { _ = srv.Run(ctx) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if addr := srv.HTTPAddr(); addr != "" {
+				return srv, cancel, "http://" + addr
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("hub failed to bind")
+		return nil, nil, ""
+	}
+
+	// 1. Login on Hub #1
+	srv1, cancel1, url1 := startHub()
+	resp, err := http.Post(url1+"/api/v1/auth/login", "application/json",
+		strings.NewReader(`{"username":"admin","password":"StrongPassword!123"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v status=%v", err, resp)
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&loginRes)
+	_ = resp.Body.Close()
+	if !strings.HasPrefix(loginRes.Token, "sess-") {
+		t.Fatalf("expected sess- token, got %q", loginRes.Token)
+	}
+	cancel1()
+	_ = srv1.store.Close()
+	_ = srv1.logger.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// 2. Restart Hub #2 on same SQLite DB -> same session token must still authenticate!
+	srv2, cancel2, url2 := startHub()
+	defer func() {
+		cancel2()
+		_ = srv2.store.Close()
+		_ = srv2.logger.Close()
+	}()
+	req, _ := http.NewRequest(http.MethodGet, url2+"/api/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	sresp, err := http.DefaultClient.Do(req)
+	if err != nil || sresp.StatusCode != http.StatusOK {
+		t.Fatalf("expected persisted session to survive Hub restart (200), got err=%v status=%v", err, sresp)
+	}
+	_ = sresp.Body.Close()
+}

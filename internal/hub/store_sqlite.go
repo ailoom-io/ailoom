@@ -16,7 +16,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const sqliteRequestLogMaxRows = 100000
+const (
+	sqliteRequestLogMaxRows   = 100000
+	sqliteLogBatchSize        = 100
+	sqliteLogFlushInterval    = 500 * time.Millisecond
+	sqliteLogChannelCapacity  = 4096
+)
 
 // SQLiteStore 基于纯 Go SQLite（modernc.org/sqlite，零 CGO）实现 Store 与 RequestLogger。
 // 所有表结构采用标准关系型 SQL（便于后续无缝迁往 PostgreSQL），并开启 WAL 模式保障并发读写。
@@ -24,6 +29,16 @@ type SQLiteStore struct {
 	mu       sync.Mutex
 	db       *sql.DB
 	reqCount int64
+
+	logCh     chan RequestLogEntry
+	flushReq  chan chan struct{}
+	stopCh    chan struct{}
+	writerWG  sync.WaitGroup
+	closeOnce sync.Once
+
+	quotaMu    sync.RWMutex
+	dayUsage   map[string]int64 // "YYYY-MM-DD\x00keyID" -> total_tokens
+	monthUsage map[string]int64 // "YYYY-MM\x00keyID" -> total_tokens
 }
 
 var (
@@ -41,6 +56,13 @@ CREATE TABLE IF NOT EXISTS users (
 	must_change_password INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+	token_hash TEXT PRIMARY KEY,
+	username TEXT NOT NULL,
+	role TEXT NOT NULL,
+	expires_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -225,7 +247,14 @@ func NewSQLiteStore(dbPath, legacyStatePath, legacyAccessLogPath string, initial
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
 
-	st := &SQLiteStore{db: db}
+	st := &SQLiteStore{
+		db:         db,
+		logCh:      make(chan RequestLogEntry, sqliteLogChannelCapacity),
+		flushReq:   make(chan chan struct{}, 16),
+		stopCh:     make(chan struct{}),
+		dayUsage:   make(map[string]int64),
+		monthUsage: make(map[string]int64),
+	}
 	// 无损增量列迁移：兼容已存在的旧版 data/ailoom.db。
 	st.ensureColumn("api_keys", "daily_token_limit", "INTEGER NOT NULL DEFAULT 0")
 	st.ensureColumn("api_keys", "monthly_token_limit", "INTEGER NOT NULL DEFAULT 0")
@@ -259,6 +288,9 @@ func NewSQLiteStore(dbPath, legacyStatePath, legacyAccessLogPath string, initial
 	if st.countTable("usage_daily") == 0 && st.countTable("request_logs") > 0 {
 		st.backfillUsageDaily()
 	}
+	st.preloadQuotaCache()
+	st.writerWG.Add(1)
+	go st.runLogWriter()
 	return st, nil
 }
 
@@ -281,10 +313,49 @@ func (s *SQLiteStore) backfillUsageDaily() {
 }
 
 func (s *SQLiteStore) Close() error {
-	if s.db != nil {
-		return s.db.Close()
+	var closeErr error
+	s.closeOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+			s.writerWG.Wait()
+		}
+		if s.db != nil {
+			closeErr = s.db.Close()
+		}
+	})
+	return closeErr
+}
+
+func (s *SQLiteStore) preloadQuotaCache() {
+	now := time.Now().UTC()
+	today := now.Format("2006-01-02")
+	month := now.Format("2006-01")
+	monthStart := month + "-01"
+
+	s.quotaMu.Lock()
+	defer s.quotaMu.Unlock()
+	if rows, err := s.db.Query(`
+		SELECT key_id,
+		       COALESCE(SUM(CASE WHEN day = ? THEN total_tokens ELSE 0 END), 0),
+		       COALESCE(SUM(total_tokens), 0)
+		FROM usage_daily
+		WHERE key_id != '' AND day >= ?
+		GROUP BY key_id
+	`, today, monthStart); err == nil {
+		for rows.Next() {
+			var kid string
+			var dTok, mTok int64
+			if rows.Scan(&kid, &dTok, &mTok) == nil {
+				if dTok > 0 {
+					s.dayUsage[today+"\x00"+kid] = dTok
+				}
+				if mTok > 0 {
+					s.monthUsage[month+"\x00"+kid] = mTok
+				}
+			}
+		}
+		_ = rows.Close()
 	}
-	return nil
 }
 
 func (s *SQLiteStore) ensureColumn(table, column, definition string) {
@@ -446,6 +517,55 @@ func (s *SQLiteStore) UpdateUserPassword(username, newPassword string) error {
 		return fmt.Errorf("user %q not found", username)
 	}
 	return nil
+}
+
+func (s *SQLiteStore) SaveAdminSession(tokenHash, username, role string, expiresAt time.Time) {
+	if tokenHash == "" {
+		return
+	}
+	s.mu.Lock()
+	_, _ = s.db.Exec(
+		`INSERT INTO admin_sessions (token_hash, username, role, expires_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(token_hash) DO UPDATE SET username = excluded.username, role = excluded.role, expires_at = excluded.expires_at`,
+		tokenHash, username, role, expiresAt.UTC().Format(time.RFC3339),
+	)
+	s.mu.Unlock()
+}
+
+func (s *SQLiteStore) FindAdminSession(tokenHash string) (AdminSessionRecord, bool) {
+	if tokenHash == "" {
+		return AdminSessionRecord{}, false
+	}
+	var rec AdminSessionRecord
+	err := s.db.QueryRow(
+		`SELECT token_hash, username, role, expires_at FROM admin_sessions WHERE token_hash = ?`,
+		tokenHash,
+	).Scan(&rec.TokenHash, &rec.Username, &rec.Role, &rec.ExpiresAt)
+	if err != nil {
+		return AdminSessionRecord{}, false
+	}
+	if subtle.ConstantTimeCompare([]byte(rec.TokenHash), []byte(tokenHash)) != 1 {
+		return AdminSessionRecord{}, false
+	}
+	if exp, err := time.Parse(time.RFC3339, rec.ExpiresAt); err != nil || !time.Now().UTC().Before(exp) {
+		return AdminSessionRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *SQLiteStore) DeleteAdminSession(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	s.mu.Lock()
+	_, _ = s.db.Exec(`DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
+	s.mu.Unlock()
+}
+
+func (s *SQLiteStore) PruneExpiredAdminSessions(now time.Time) {
+	s.mu.Lock()
+	_, _ = s.db.Exec(`DELETE FROM admin_sessions WHERE expires_at <= ?`, now.UTC().Format(time.RFC3339))
+	s.mu.Unlock()
 }
 
 // --- Dynamic Gateway API Keys ---
@@ -849,7 +969,7 @@ func (s *SQLiteStore) SaveAlerts(alerts []Alert) {
 	_ = tx.Commit()
 }
 
-// --- Gateway Request Logs (SQLite) ---
+// --- Gateway Request Logs (SQLite Async Batched Writer + In-Memory Quota Cache) ---
 
 func (s *SQLiteStore) Record(e RequestLogEntry) {
 	if e.ID == "" {
@@ -858,48 +978,157 @@ func (s *SQLiteStore) Record(e RequestLogEntry) {
 	if e.Timestamp == "" {
 		e.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.db.Exec(
-		`INSERT INTO request_logs (id, timestamp, method, path, status, latency_ms, client_ip, caller_type, caller_name, caller_id, model, service, target, stream, prompt_tokens, completion_tokens, total_tokens, error)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.Timestamp, e.Method, e.Path, e.Status, e.LatencyMS, e.ClientIP,
-		e.CallerType, e.CallerName, e.CallerID, e.Model, e.Service, e.Target,
-		boolToInt(e.Stream), e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.Error,
-	)
-	if isInferencePath(e.Path) && len(e.Timestamp) >= 10 {
+	// 同步更新内存配额缓存（微秒级无盘 I/O），保证高并发下的日/月额度拦截即时准确。
+	if isInferencePath(e.Path) && e.CallerID != "" && e.TotalTokens > 0 && len(e.Timestamp) >= 10 {
 		day := e.Timestamp[:10]
-		svc := e.Service
-		if svc == "" {
-			svc = e.Model
-		}
-		if svc == "" {
-			svc = "(unknown)"
-		}
-		errInc := int64(0)
-		if e.Status >= 400 {
-			errInc = 1
-		}
-		_, _ = s.db.Exec(
-			`INSERT INTO usage_daily (day, key_id, key_name, service, requests, errors, prompt_tokens, completion_tokens, total_tokens)
-			 VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
-			 ON CONFLICT(day, key_id, service) DO UPDATE SET
-			   key_name = CASE WHEN excluded.key_name != '' THEN excluded.key_name ELSE usage_daily.key_name END,
-			   requests = usage_daily.requests + 1,
-			   errors = usage_daily.errors + excluded.errors,
-			   prompt_tokens = usage_daily.prompt_tokens + excluded.prompt_tokens,
-			   completion_tokens = usage_daily.completion_tokens + excluded.completion_tokens,
-			   total_tokens = usage_daily.total_tokens + excluded.total_tokens`,
-			day, e.CallerID, e.CallerName, svc, errInc, e.PromptTokens, e.CompletionTokens, e.TotalTokens,
-		)
+		month := e.Timestamp[:7]
+		s.quotaMu.Lock()
+		s.dayUsage[day+"\x00"+e.CallerID] += e.TotalTokens
+		s.monthUsage[month+"\x00"+e.CallerID] += e.TotalTokens
+		s.quotaMu.Unlock()
 	}
-	s.reqCount++
-	if s.reqCount%500 == 0 {
-		_, _ = s.db.Exec(`DELETE FROM request_logs WHERE seq NOT IN (SELECT seq FROM request_logs ORDER BY seq DESC LIMIT ?)`, sqliteRequestLogMaxRows)
+	if s.logCh == nil {
+		s.writeLogBatch([]RequestLogEntry{e})
+		return
+	}
+	select {
+	case s.logCh <- e:
+	default:
+		// 极端洪峰缓冲满时降级直写，避免丢日志
+		s.writeLogBatch([]RequestLogEntry{e})
 	}
 }
 
+// Flush 阻塞直到异步写入队列中的所有日志已提交到 SQLite。
+func (s *SQLiteStore) Flush() {
+	if s.flushReq == nil {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case s.flushReq <- done:
+		select {
+		case <-done:
+		case <-s.stopCh:
+		}
+	case <-s.stopCh:
+	}
+}
+
+func (s *SQLiteStore) runLogWriter() {
+	defer s.writerWG.Done()
+	ticker := time.NewTicker(sqliteLogFlushInterval)
+	defer ticker.Stop()
+
+	batch := make([]RequestLogEntry, 0, sqliteLogBatchSize)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		s.writeLogBatch(batch)
+		batch = batch[:0]
+	}
+
+	for {
+		select {
+		case e := <-s.logCh:
+			batch = append(batch, e)
+			if len(batch) >= sqliteLogBatchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		case done := <-s.flushReq:
+			for {
+				select {
+				case e := <-s.logCh:
+					batch = append(batch, e)
+				default:
+					flush()
+					close(done)
+					goto nextLoop
+				}
+			}
+		case <-s.stopCh:
+			for {
+				select {
+				case e := <-s.logCh:
+					batch = append(batch, e)
+				default:
+					flush()
+					return
+				}
+			}
+		}
+	nextLoop:
+	}
+}
+
+func (s *SQLiteStore) writeLogBatch(batch []RequestLogEntry) {
+	if len(batch) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	insLog, err1 := tx.Prepare(`INSERT INTO request_logs (id, timestamp, method, path, status, latency_ms, client_ip, caller_type, caller_name, caller_id, model, service, target, stream, prompt_tokens, completion_tokens, total_tokens, error)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	insDaily, err2 := tx.Prepare(`INSERT INTO usage_daily (day, key_id, key_name, service, requests, errors, prompt_tokens, completion_tokens, total_tokens)
+		 VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+		 ON CONFLICT(day, key_id, service) DO UPDATE SET
+		   key_name = CASE WHEN excluded.key_name != '' THEN excluded.key_name ELSE usage_daily.key_name END,
+		   requests = usage_daily.requests + 1,
+		   errors = usage_daily.errors + excluded.errors,
+		   prompt_tokens = usage_daily.prompt_tokens + excluded.prompt_tokens,
+		   completion_tokens = usage_daily.completion_tokens + excluded.completion_tokens,
+		   total_tokens = usage_daily.total_tokens + excluded.total_tokens`)
+	if err1 != nil || err2 != nil {
+		if insLog != nil {
+			_ = insLog.Close()
+		}
+		if insDaily != nil {
+			_ = insDaily.Close()
+		}
+		_ = tx.Rollback()
+		return
+	}
+	prevCount := s.reqCount
+	for _, e := range batch {
+		_, _ = insLog.Exec(
+			e.ID, e.Timestamp, e.Method, e.Path, e.Status, e.LatencyMS, e.ClientIP,
+			e.CallerType, e.CallerName, e.CallerID, e.Model, e.Service, e.Target,
+			boolToInt(e.Stream), e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.Error,
+		)
+		if isInferencePath(e.Path) && len(e.Timestamp) >= 10 {
+			day := e.Timestamp[:10]
+			svc := e.Service
+			if svc == "" {
+				svc = e.Model
+			}
+			if svc == "" {
+				svc = "(unknown)"
+			}
+			errInc := int64(0)
+			if e.Status >= 400 {
+				errInc = 1
+			}
+			_, _ = insDaily.Exec(day, e.CallerID, e.CallerName, svc, errInc, e.PromptTokens, e.CompletionTokens, e.TotalTokens)
+		}
+		s.reqCount++
+	}
+	_ = insLog.Close()
+	_ = insDaily.Close()
+	if s.reqCount/500 > prevCount/500 {
+		_, _ = tx.Exec(`DELETE FROM request_logs WHERE seq NOT IN (SELECT seq FROM request_logs ORDER BY seq DESC LIMIT ?)`, sqliteRequestLogMaxRows)
+	}
+	_ = tx.Commit()
+}
+
 func (s *SQLiteStore) Query(f RequestLogFilter) ([]RequestLogEntry, int) {
+	s.Flush()
 	where := make([]string, 0, 5)
 	args := make([]any, 0, 8)
 
@@ -995,6 +1224,26 @@ func (s *SQLiteStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
 	if len(sinceDay) >= 10 {
 		sinceDay = sinceDay[:10]
 	}
+	now := time.Now().UTC()
+	today := now.Format("2006-01-02")
+	month := now.Format("2006-01")
+	monthStart := month + "-01"
+
+	// 热点路径直接命中内存计数器（O(1)，零 SQLite 锁竞争）
+	if sinceDay == today {
+		s.quotaMu.RLock()
+		v := s.dayUsage[today+"\x00"+keyID]
+		s.quotaMu.RUnlock()
+		return v
+	}
+	if sinceDay == monthStart {
+		s.quotaMu.RLock()
+		v := s.monthUsage[month+"\x00"+keyID]
+		s.quotaMu.RUnlock()
+		return v
+	}
+
+	s.Flush()
 	var sum sql.NullInt64
 	_ = s.db.QueryRow(
 		`SELECT COALESCE(SUM(total_tokens), 0) FROM usage_daily WHERE key_id = ? AND day >= ?`,
@@ -1004,6 +1253,7 @@ func (s *SQLiteStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
 }
 
 func (s *SQLiteStore) UsageSummary(days int, keyID string) UsageReport {
+	s.Flush()
 	days = normalizeUsageDays(days)
 	keyID = strings.TrimSpace(keyID)
 	now := time.Now().UTC()
