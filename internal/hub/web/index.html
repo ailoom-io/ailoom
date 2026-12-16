@@ -601,6 +601,29 @@
     </div>
   </div>
 
+  <!-- Run Parameterized Node Action Modal -->
+  <div id="action-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3 id="act-modal-title">Run Action</h3>
+        <button id="close-act-modal-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="action-form" class="login-form">
+        <div id="act-modal-desc" class="hint"></div>
+        <div id="act-params-container" class="login-pane"></div>
+        <div class="form-row">
+          <label for="act-timeout-sec">Timeout (seconds, optional; default uses agent setting)</label>
+          <input id="act-timeout-sec" type="number" min="1" max="600" placeholder="e.g. 60" />
+        </div>
+        <div id="act-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="cancel-act-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="run-act-submit-btn" type="submit" class="btn btn-primary">Run Action</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

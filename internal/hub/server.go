@@ -16,6 +16,7 @@ import (
 	"github.com/ailoom-io/ailoom/internal/config"
 	"github.com/ailoom-io/ailoom/internal/hub/web"
 	"github.com/ailoom-io/ailoom/internal/logging"
+	"github.com/ailoom-io/ailoom/internal/protocol"
 	"github.com/ailoom-io/ailoom/pkg/extension"
 	"github.com/ailoom-io/ailoom/pkg/security"
 	"google.golang.org/grpc"
@@ -727,10 +728,61 @@ func (s *Server) handleNodeSubroutes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action is required"})
 		return
 	}
+	if req.Action == builtinAgentLogsAction {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "internal log action cannot be invoked directly"})
+		return
+	}
+	if req.TimeoutMs < 0 || req.TimeoutMs > 600000 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "timeout_ms must be between 0 and 600000"})
+		return
+	}
+
+	// Hub 侧前置白名单与参数边界校验，拦截非法动作、未声明参数及超长/控制字符注入。
+	nodeInfo := sess.Info()
+	var matchedAct *protocol.ActionDescriptor
+	for i := range nodeInfo.Actions {
+		if nodeInfo.Actions[i].Name == req.Action {
+			matchedAct = &nodeInfo.Actions[i]
+			break
+		}
+	}
+	if matchedAct == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": fmt.Sprintf("action %q is not whitelisted on node %q", req.Action, nodeID),
+		})
+		return
+	}
+	allowedParams := make(map[string]struct{}, len(matchedAct.ParamNames))
+	for _, p := range matchedAct.ParamNames {
+		allowedParams[p] = struct{}{}
+	}
+	for k, v := range req.Params {
+		if _, ok := allowedParams[k]; !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("unknown parameter %q for action %q", k, req.Action),
+			})
+			return
+		}
+		if len(v) > 512 || strings.ContainsAny(v, "\x00\r\n") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("parameter %q contains invalid characters or exceeds 512 bytes", k),
+			})
+			return
+		}
+	}
 
 	res, err := sess.InvokeAction(r.Context(), req.Action, req.Params, req.TimeoutMs)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if res.GetExitCode() == -1 && isActionValidationError(res.GetErrorMessage()) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":         res.GetErrorMessage(),
+			"exit_code":     res.GetExitCode(),
+			"error_message": res.GetErrorMessage(),
+		})
 		return
 	}
 
@@ -740,6 +792,14 @@ func (s *Server) handleNodeSubroutes(w http.ResponseWriter, r *http.Request) {
 		"stderr":        res.GetStderr(),
 		"error_message": res.GetErrorMessage(),
 	})
+}
+
+func isActionValidationError(msg string) bool {
+	return strings.Contains(msg, "missing required parameter") ||
+		strings.Contains(msg, "failed whitelist validation") ||
+		strings.Contains(msg, "unknown parameter") ||
+		strings.Contains(msg, "not whitelisted") ||
+		strings.Contains(msg, "invalid control characters")
 }
 
 // handleOpenAIModels returns an OpenAI-compatible /v1/models payload aggregated from

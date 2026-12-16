@@ -41,17 +41,6 @@
       "max_concurrency": 4
     }
   ],
-  "actions": [
-    {
-      "name": "gpu_status",
-      "description": "Query local NVIDIA GPU utilization and VRAM",
-      "command": [
-        "nvidia-smi",
-        "--query-gpu=utilization.gpu,memory.used,memory.total",
-        "--format=csv,noheader"
-      ],
-      "timeout_sec": 8,
-      "max_output_bytes": 16384
-    }
-  ]
+  "action_presets": ["lmstudio", "ollama", "nvidia"],
+  "actions": []
 }

@@ -825,3 +825,42 @@ func TestUnifiedServiceHealthRequiresReadyModelInstanceOnNode(t *testing.T) {
 		t.Fatalf("expected healthy (1/1) once LM Studio loads model, got %+v", h2)
 	}
 }
+
+func TestHubNodeActionValidationRejectsBadParamsAndTimeout(t *testing.T) {
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	srv.registry.RegisterControl(protocol.NodeInfo{
+		NodeID:       "edge-act-01",
+		Capabilities: []string{"actions"},
+		Actions: []protocol.ActionDescriptor{
+			{Name: "lms_load", Description: "Load model", ParamNames: []string{"model"}},
+		},
+	}, nil)
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"internal logs spoof", `{"action":"__ailoom_logs"}`, "internal log action"},
+		{"unlisted action", `{"action":"rm_rf"}`, "not whitelisted"},
+		{"negative timeout", `{"action":"lms_load","timeout_ms":-1}`, "timeout_ms"},
+		{"excessive timeout", `{"action":"lms_load","timeout_ms":9999999}`, "timeout_ms"},
+		{"unknown param", `{"action":"lms_load","params":{"model":"gemma","extra":"bad"}}`, "unknown parameter"},
+		{"control char param", `{"action":"lms_load","params":{"model":"gemma\nwhoami"}}`, "invalid characters"},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/edge-act-01/actions", bytes.NewBufferString(tc.body))
+		srv.handleNodeSubroutes(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s: expected 400 containing %q, got %d %s", tc.name, tc.want, rec.Code, rec.Body.String())
+		}
+	}
+}

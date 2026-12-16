@@ -49,7 +49,11 @@ func New(cfg *config.AgentConfig) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	exec, err := NewSafeExecutor(cfg.Actions)
+	effectiveActions, err := cfg.EffectiveActions()
+	if err != nil {
+		return nil, err
+	}
+	exec, err := NewSafeExecutor(effectiveActions)
 	if err != nil {
 		return nil, err
 	}
@@ -343,13 +347,18 @@ func (a *Agent) runControlRecvLoop(
 				} else {
 					// 注册为可路由实例：Hub 按 protocol.DeployedInstanceID 约定的标识直接命中，
 					// 否则部署出来的模型既不在 /v1/models 也无法承接流量。
-					a.proxy.AddInstance(config.AIBackendConfig{
+					backendCfg := config.AIBackendConfig{
 						Name:           protocol.DeployedInstanceName(req.GetModelId(), replicaIndex),
 						Engine:         req.GetEngine(),
 						Endpoint:       fmt.Sprintf("http://127.0.0.1:%d", out.Port),
 						Models:         []string{req.GetModelId()},
 						MaxConcurrency: deployedInstanceConcurrency,
-					})
+					}
+					if out.Runtime == "simulated" {
+						a.proxy.AddSimulatedInstance(backendCfg)
+					} else {
+						a.proxy.AddInstance(backendCfg)
+					}
 					a.logger.Infof("deploy ready model=%s replica=%d runtime=%s port=%d instance=%s",
 						req.GetModelId(), replicaIndex, out.Runtime, out.Port, out.InstanceID)
 				}
@@ -483,7 +492,7 @@ func (a *Agent) hasCapability(cap string) bool {
 	case "infer":
 		return len(a.cfg.AIBackends) > 0
 	case "actions":
-		return len(a.cfg.Actions) > 0
+		return len(a.executor.Descriptors()) > 0
 	default:
 		return false
 	}

@@ -26,7 +26,8 @@ type backendInstance struct {
 	id           string
 	cfg          config.AIBackendConfig
 	sem          chan struct{}
-	autoDiscover bool // models 留空且为 lmstudio/ollama/vllm 时自动探测 /v1/models
+	autoDiscover bool // models 留空且为 lmstudio/ollama/vllm/llama_cpp 时自动探测 /v1/models
+	skipProbe    bool // simulated 模拟部署不监听真实端口，跳过 TCP 探活
 
 	mu               sync.RWMutex
 	status           string // ready | unhealthy
@@ -189,6 +190,9 @@ func (p *LocalAIProxy) RefreshDiscoveredModels(ctx context.Context) {
 	probeClient := &http.Client{Timeout: 2 * time.Second}
 	modelsChanged := false
 	for _, inst := range targets {
+		if inst.skipProbe {
+			continue
+		}
 		if !inst.autoDiscover {
 			if err := probeTCPReachable(ctx, inst.cfg.Endpoint); err != nil {
 				inst.markUnhealthy(err)
@@ -313,7 +317,17 @@ func sameStringSlice(a, b []string) bool {
 // AddInstance 在运行时注册一个推理实例（部署成功后调用）。
 // 同名实例会被替换，等价于「重新部署同一副本」。
 func (p *LocalAIProxy) AddInstance(b config.AIBackendConfig) {
+	p.addInstance(b, false)
+}
+
+// AddSimulatedInstance 注册无真实端口监听的 simulated 模拟部署实例（跳过 TCP 探活）。
+func (p *LocalAIProxy) AddSimulatedInstance(b config.AIBackendConfig) {
+	p.addInstance(b, true)
+}
+
+func (p *LocalAIProxy) addInstance(b config.AIBackendConfig, skipProbe bool) {
 	inst := newNodeInstance(p.nodeID, b)
+	inst.skipProbe = skipProbe
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, exists := p.byID[inst.id]; exists {

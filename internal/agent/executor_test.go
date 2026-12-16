@@ -578,3 +578,39 @@ func TestLocalAIProxyRefreshMarksDownBackendsUnhealthyAndClearsModels(t *testing
 		t.Fatalf("expected unhealthy lmstudio with 0 models after stop, got %+v", descs)
 	}
 }
+
+func TestActionPresetsAndStrictParamValidation(t *testing.T) {
+	allPresets := config.ValidActionPresets()
+	if len(allPresets) < 5 {
+		t.Fatalf("expected at least 5 action presets, got %v", allPresets)
+	}
+	expanded, err := config.ExpandActionPresets(allPresets, nil)
+	if err != nil {
+		t.Fatalf("ExpandActionPresets: %v", err)
+	}
+	if _, err := config.ExpandActionPresets([]string{"nonexistent_pack"}, nil); err == nil {
+		t.Fatal("expected error for unknown action_preset")
+	}
+
+	exec, err := NewSafeExecutor(expanded)
+	if err != nil {
+		t.Fatalf("NewSafeExecutor: %v", err)
+	}
+
+	// 1. Missing required param.
+	if res := exec.Execute(context.Background(), "lms_load", nil); res.ExitCode != -1 || !strings.Contains(res.ErrorMessage, "missing required parameter") {
+		t.Fatalf("expected missing required parameter error, got %+v", res)
+	}
+	// 2. Unknown undeclared param.
+	if res := exec.Execute(context.Background(), "lms_load", map[string]string{"model": "google/gemma-4-12b", "inject": "1"}); res.ExitCode != -1 || !strings.Contains(res.ErrorMessage, "unknown parameter") {
+		t.Fatalf("expected unknown parameter error, got %+v", res)
+	}
+	// 3. Control character injection.
+	if res := exec.Execute(context.Background(), "lms_load", map[string]string{"model": "gemma\nrm"}); res.ExitCode != -1 || !strings.Contains(res.ErrorMessage, "invalid control characters") {
+		t.Fatalf("expected control char rejection, got %+v", res)
+	}
+	// 4. Regex whitelist violation.
+	if res := exec.Execute(context.Background(), "lms_load", map[string]string{"model": "gemma;whoami"}); res.ExitCode != -1 || !strings.Contains(res.ErrorMessage, "failed whitelist validation") {
+		t.Fatalf("expected regex whitelist rejection, got %+v", res)
+	}
+}

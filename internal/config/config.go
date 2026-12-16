@@ -148,8 +148,14 @@ type AgentConfig struct {
 	Telemetry    telemetry.Config  `json:"telemetry,omitempty"`
 	Docker       DockerConfig      `json:"docker,omitempty"`
 	K8s          K8sConfig         `json:"k8s,omitempty"`
-	AIBackends   []AIBackendConfig `json:"ai_backends,omitempty"`
-	Actions      []ActionConfig    `json:"actions,omitempty"`
+	AIBackends    []AIBackendConfig `json:"ai_backends,omitempty"`
+	ActionPresets []string          `json:"action_presets,omitempty"` // lmstudio | ollama | nvidia | docker | k8s
+	Actions       []ActionConfig    `json:"actions,omitempty"`
+}
+
+// EffectiveActions 返回展开 action_presets 并合并自定义 actions 后的最终动作列表。
+func (c *AgentConfig) EffectiveActions() ([]ActionConfig, error) {
+	return ExpandActionPresets(c.ActionPresets, c.Actions)
 }
 
 func LoadHubConfig(path string) (*HubConfig, error) {
@@ -268,6 +274,10 @@ func (c *AgentConfig) Validate() error {
 		if err := validateLoopbackEndpoint(b.Endpoint); err != nil {
 			return fmt.Errorf("agent config: ai_backend %q: %w", b.Name, err)
 		}
+	}
+
+	if _, err := ExpandActionPresets(c.ActionPresets, nil); err != nil {
+		return err
 	}
 
 	seenActions := make(map[string]struct{}, len(c.Actions))

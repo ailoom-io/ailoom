@@ -116,7 +116,14 @@ export function renderNodes(nodes) {
         const btn = document.createElement("button");
         btn.className = "btn btn-secondary";
         btn.textContent = "Run: " + act.name;
-        btn.addEventListener("click", () => invokeAction(node.node_id, act));
+        if (act.description) btn.title = act.description;
+        btn.addEventListener("click", () => {
+          if (act.param_names && act.param_names.length) {
+            openActionModal(node.node_id, act);
+          } else {
+            executeAction(node.node_id, act.name, {}, 0);
+          }
+        });
         chips.appendChild(btn);
       });
       aSec.appendChild(chips);
@@ -152,27 +159,74 @@ export function renderLogSources(nodes) {
   if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
 }
 
-async function invokeAction(nodeId, act) {
-  const params = {};
-  if (act.param_names && act.param_names.length) {
-    for (const p of act.param_names) {
-      const v = window.prompt(`Parameter "${p}" for ${act.name}:`, "");
-      if (v === null) return;
-      params[p] = v;
-    }
+let pendingActionCtx = null;
+
+function paramPlaceholder(paramName) {
+  switch (paramName) {
+    case "model":
+      return "e.g. google/gemma-4-12b or qwen2.5:7b";
+    case "container":
+      return "e.g. ailoom-edge-gpu-01-qwen-0";
+    case "tail":
+      return "e.g. 100";
+    case "namespace":
+      return "e.g. ailoom";
+    case "pod":
+      return "e.g. ailoom-edge-gpu-01-qwen-0-xxx";
+    default:
+      return `Enter ${paramName}`;
   }
-  $("action-output").textContent = `Running ${act.name} on ${nodeId}...`;
+}
+
+function openActionModal(nodeId, act) {
+  pendingActionCtx = { nodeId, act };
+  $("act-modal-title").textContent = `Run Action: ${act.name}`;
+  $("act-modal-desc").textContent = `Node: ${nodeId}` + (act.description ? ` · ${act.description}` : "");
+  $("act-modal-err").textContent = "";
+  $("act-timeout-sec").value = "";
+  const container = $("act-params-container");
+  container.innerHTML = "";
+  (act.param_names || []).forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "form-row";
+    const lbl = document.createElement("label");
+    lbl.textContent = `${p} *`;
+    const input = document.createElement("input");
+    input.dataset.paramName = p;
+    input.placeholder = paramPlaceholder(p);
+    if (p === "tail") input.value = "100";
+    if (p === "namespace") input.value = "ailoom";
+    row.appendChild(lbl);
+    row.appendChild(input);
+    container.appendChild(row);
+  });
+  $("action-modal").classList.remove("hidden");
+  const firstInput = container.querySelector("input");
+  if (firstInput) firstInput.focus();
+}
+
+function closeActionModal() {
+  $("action-modal").classList.add("hidden");
+  pendingActionCtx = null;
+}
+
+async function executeAction(nodeId, actionName, params, timeoutMs) {
+  $("action-output").textContent = `Running ${actionName} on ${nodeId}...`;
+  const payload = { action: actionName, params };
+  if (timeoutMs > 0) payload.timeout_ms = timeoutMs;
   const res = await apiFetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/actions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: act.name, params }),
+    body: JSON.stringify(payload),
   });
   const data = await res.json();
   $("action-output").textContent =
-    `node=${nodeId} action=${act.name} exit_code=${data.exit_code ?? res.status}\n` +
-    (data.error_message ? `error: ${data.error_message}\n` : "") +
+    `node=${nodeId} action=${actionName} exit_code=${data.exit_code ?? res.status}\n` +
+    (data.error ? `error: ${data.error}\n` : "") +
+    (!data.error && data.error_message ? `error: ${data.error_message}\n` : "") +
     (data.stdout ? `\n--- stdout ---\n${data.stdout}` : "") +
     (data.stderr ? `\n--- stderr ---\n${data.stderr}` : "");
+  return { ok: res.ok, status: res.status, data };
 }
 
 export async function fetchLogs() {
@@ -202,4 +256,42 @@ export function initNodesAndLogsEvents() {
   });
   $("fetch-logs-btn").addEventListener("click", fetchLogs);
   $("log-source-select").addEventListener("change", fetchLogs);
+
+  $("close-act-modal-btn").addEventListener("click", closeActionModal);
+  $("cancel-act-modal-btn").addEventListener("click", closeActionModal);
+  $("action-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!pendingActionCtx) return;
+    $("act-modal-err").textContent = "";
+    const params = {};
+    const inputs = Array.from($("act-params-container").querySelectorAll("input[data-param-name]"));
+    for (const inp of inputs) {
+      const val = inp.value.trim();
+      if (!val) {
+        $("act-modal-err").textContent = `Parameter "${inp.dataset.paramName}" is required`;
+        inp.focus();
+        return;
+      }
+      params[inp.dataset.paramName] = val;
+    }
+    const rawTimeout = parseInt($("act-timeout-sec").value, 10);
+    const timeoutMs = !Number.isNaN(rawTimeout) && rawTimeout > 0 ? rawTimeout * 1000 : 0;
+
+    const btn = $("run-act-submit-btn");
+    btn.disabled = true;
+    btn.textContent = "Running...";
+    try {
+      const { ok, data } = await executeAction(pendingActionCtx.nodeId, pendingActionCtx.act.name, params, timeoutMs);
+      if (!ok) {
+        $("act-modal-err").textContent = data.error || data.error_message || "Action validation failed";
+        return;
+      }
+      closeActionModal();
+    } catch (err) {
+      $("act-modal-err").textContent = "Network error: " + err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Run Action";
+    }
+  });
 }

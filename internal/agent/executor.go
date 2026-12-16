@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 const (
 	defaultActionTimeout  = 30 * time.Second
 	defaultMaxOutputBytes = 64 * 1024
+	maxActionParamLen     = 512
 )
 
 type compiledAction struct {
@@ -51,12 +53,19 @@ func NewSafeExecutor(cfgs []config.ActionConfig) (*SafeExecutor, error) {
 }
 
 func (e *SafeExecutor) Descriptors() []protocol.ActionDescriptor {
-	out := make([]protocol.ActionDescriptor, 0, len(e.actions))
-	for _, act := range e.actions {
+	names := make([]string, 0, len(e.actions))
+	for name := range e.actions {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]protocol.ActionDescriptor, 0, len(names))
+	for _, name := range names {
+		act := e.actions[name]
 		paramNames := make([]string, 0, len(act.cfg.Params))
 		for k := range act.cfg.Params {
 			paramNames = append(paramNames, k)
 		}
+		sort.Strings(paramNames)
 		out = append(out, protocol.ActionDescriptor{
 			Name:        act.cfg.Name,
 			Description: act.cfg.Description,
@@ -72,6 +81,22 @@ func (e *SafeExecutor) Execute(ctx context.Context, actionName string, params ma
 		return protocol.ActionResult{
 			ExitCode:     -1,
 			ErrorMessage: fmt.Sprintf("action %q is not whitelisted", actionName),
+		}
+	}
+
+	// Reject undeclared parameter keys and unsafe control characters/oversized values.
+	for k, v := range params {
+		if _, declared := act.cfg.Params[k]; !declared {
+			return protocol.ActionResult{
+				ExitCode:     -1,
+				ErrorMessage: fmt.Sprintf("unknown parameter %q is not declared for action %q", k, actionName),
+			}
+		}
+		if len(v) > maxActionParamLen || strings.ContainsAny(v, "\x00\r\n") {
+			return protocol.ActionResult{
+				ExitCode:     -1,
+				ErrorMessage: fmt.Sprintf("parameter %q contains invalid control characters or exceeds %d bytes", k, maxActionParamLen),
+			}
 		}
 	}
 
