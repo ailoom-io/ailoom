@@ -13,6 +13,7 @@ import {
   initServicesUpstreamsKeysEvents,
 } from "./js/services_upstreams_keys.js";
 import { renderModelSelect, initPlaygroundEvents } from "./js/playground.js";
+import { fetchRequestLogs, initRequestLogsEvents } from "./js/request_logs.js";
 
 function switchView(name, extTitle, extPath) {
   state.currentView = name;
@@ -30,6 +31,7 @@ function switchView(name, extTitle, extPath) {
     }
   }
   if (name === "logs") fetchLogs();
+  if (name === "requests") fetchRequestLogs();
 }
 
 function renderExtensions(exts) {
@@ -105,6 +107,7 @@ async function refreshAll() {
   renderMetrics(metrics);
   renderAlerts(state.alertsData);
   renderCurlSnippet(openAIModels.data || []);
+  if (state.currentView === "requests") fetchRequestLogs();
 }
 
 async function checkAuthAndRefresh() {
@@ -148,6 +151,7 @@ initNodesAndLogsEvents();
 initModelsAndDeploymentsEvents();
 initServicesUpstreamsKeysEvents();
 initPlaygroundEvents();
+initRequestLogsEvents();
 
 checkAuthAndRefresh();
 setInterval(() => {

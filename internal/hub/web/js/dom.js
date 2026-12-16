@@ -9,6 +9,7 @@ export const views = [
   "upstreams",
   "keys",
   "playground",
+  "requests",
   "logs",
   "ext",
 ];
@@ -22,6 +23,7 @@ export const titles = {
   upstreams: "External Upstreams",
   keys: "API Keys & Unified Gateway",
   playground: "Live Inference Playground",
+  requests: "Gateway Request Logs",
   logs: "Hub & Agent Runtime Logs",
 };
 

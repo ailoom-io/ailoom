@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -140,6 +141,7 @@ type Server struct {
 
 	alerts         *AlertManager
 	metrics        *MetricsCollector
+	reqLogs        *RequestLogStore
 	endpointClient *http.Client
 
 	sessMu        sync.RWMutex
@@ -198,6 +200,12 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	}
 	registry := NewRegistry()
 	alerts := NewAlertManager(store, logger, cfg.AlertWebhookURL)
+	accessLogPath := ""
+	if cfg.LogFile != "" {
+		accessLogPath = filepath.Join(filepath.Dir(cfg.LogFile), "access.jsonl")
+	} else if cfg.StateFile != "" {
+		accessLogPath = filepath.Join(filepath.Dir(cfg.StateFile), "access.jsonl")
+	}
 	s := &Server{
 		cfg:             cfg,
 		creds:           creds,
@@ -208,6 +216,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		loginLimiter:    newRateLimiter(),
 		alerts:          alerts,
 		metrics:         NewMetricsCollector(registry, store, alerts, logger),
+		reqLogs:         NewRequestLogStore(accessLogPath, requestLogMaxEntries),
 		endpointClient:  &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
 		adminSessions:   make(map[string]adminSession),
 		mux:             mux,
@@ -280,11 +289,16 @@ func New(cfg *config.HubConfig) (*Server, error) {
 //   - Data plane (/v1/*): dynamic sk-ailoom-* API keys, static root auth.api_keys, or admin session.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		isDataPath := strings.HasPrefix(path, "/v1/")
+		if isDataPath && s.reqLogs != nil {
+			s.serveDataPathWithLog(w, r, next)
+			return
+		}
 		if !s.isAuthEnabled() {
 			next.ServeHTTP(w, r)
 			return
 		}
-		path := r.URL.Path
 		if path == "/api/v1/auth/login" || path == "/api/v1/auth/status" {
 			next.ServeHTTP(w, r)
 			return
@@ -294,34 +308,25 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		isControlPath := strings.HasPrefix(path, "/api/") || path == "/metrics"
-		isDataPath := strings.HasPrefix(path, "/v1/")
-		if !isControlPath && !isDataPath {
+		if !isControlPath {
 			next.ServeHTTP(w, r)
 			return
 		}
 		token := extractAPIKey(r)
-		if isControlPath {
-			if !s.isAdminCredential(token) {
-				if s.isDynamicAPIKey(token) {
-					writeJSON(w, http.StatusForbidden, map[string]string{
-						"error": "forbidden: inference API keys cannot access management or metrics endpoints",
-					})
-					return
-				}
-				w.Header().Set("WWW-Authenticate", `Bearer realm="ailoom-hub"`)
-				writeJSON(w, http.StatusUnauthorized, map[string]string{
-					"error": "unauthorized: admin session or root API key required",
+		if !s.isAdminCredential(token) {
+			if s.isDynamicAPIKey(token) {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "forbidden: inference API keys cannot access management or metrics endpoints",
 				})
 				return
 			}
-		} else if !s.isInferenceCredential(token) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ailoom-hub"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
-				"error": "unauthorized: valid API key or admin session required",
+				"error": "unauthorized: admin session or root API key required",
 			})
 			return
 		}
-		// 首次登录未修改默认密码前，禁止访问除改密/登出/状态之外的管理面与推理接口。
+		// 首次登录未修改默认密码前，禁止访问除改密/登出/状态之外的管理面接口。
 		if sess, ok := s.lookupAdminSession(token); ok {
 			if user, uok := s.store.FindUser(sess.Username); uok && user.MustChangePassword {
 				if path != "/api/v1/auth/password" && path != "/api/v1/auth/logout" && path != "/api/v1/auth/status" {
@@ -333,26 +338,111 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				}
 			}
 		}
-		// 仅对通过管理面签发的推理 Key 生效 QPS 限制、服务作用域注入与调用统计。
-		if rec, ok := s.store.FindAPIKeyByHash(HashAPIKey(token)); ok {
-			if rec.QPSLimit > 0 && !s.limiter.Allow(rec.ID, rec.QPSLimit) {
-				w.Header().Set("Retry-After", "1")
-				writeJSON(w, http.StatusTooManyRequests, map[string]string{
-					"error": fmt.Sprintf("rate limit exceeded: %d QPS", rec.QPSLimit),
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) serveDataPathWithLog(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	started := time.Now()
+	path := r.URL.Path
+	clientIP := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		clientIP = host
+	}
+	meta := &requestLogMeta{}
+	r = r.WithContext(context.WithValue(r.Context(), ctxKeyRequestLogMeta, meta))
+	sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+
+	callerType := "anonymous"
+	callerName := "anonymous"
+	callerID := ""
+	var dynKey *APIKeyRecord
+
+	recordAndReturn := func() {
+		pTok, cTok, tTok := extractUsageTokens(sr.tail)
+		if tTok == 0 && pTok+cTok > 0 {
+			tTok = pTok + cTok
+		}
+		if dynKey != nil && isInferencePath(path) {
+			s.store.RecordAPIKeyUsage(dynKey.ID, sr.status >= 400, pTok, cTok, tTok)
+		}
+		hdr := sr.Header()
+		target := ""
+		if n := hdr.Get("X-AILoom-Node-ID"); n != "" {
+			target = "node:" + n
+			if inst := hdr.Get("X-AILoom-Instance-ID"); inst != "" {
+				target += " (" + inst + ")"
+			}
+		} else if up := hdr.Get("X-AILoom-Upstream"); up != "" {
+			target = "upstream:" + up
+		} else if ep := hdr.Get("X-AILoom-Endpoint-ID"); ep != "" {
+			target = "endpoint:" + ep
+		}
+		s.reqLogs.Record(RequestLogEntry{
+			Method:           r.Method,
+			Path:             path,
+			Status:           sr.status,
+			LatencyMS:        time.Since(started).Milliseconds(),
+			ClientIP:         clientIP,
+			CallerType:       callerType,
+			CallerName:       callerName,
+			CallerID:         callerID,
+			Model:            meta.Model,
+			Service:          hdr.Get("X-AILoom-Service"),
+			Target:           target,
+			Stream:           meta.Stream,
+			PromptTokens:     pTok,
+			CompletionTokens: cTok,
+			TotalTokens:      tTok,
+			Error:            extractErrorSummary(sr.status, sr.tail),
+		})
+	}
+	defer recordAndReturn()
+
+	token := extractAPIKey(r)
+	if sess, ok := s.lookupAdminSession(token); ok {
+		callerType = "admin"
+		callerName = sess.Username
+	} else if rec, ok := s.store.FindAPIKeyByHash(HashAPIKey(token)); ok {
+		callerType = "api_key"
+		callerName = rec.Name
+		callerID = rec.ID
+		recCopy := rec
+		dynKey = &recCopy
+	} else if s.isStaticRootAPIKey(token) {
+		callerType = "root_key"
+		callerName = "root"
+	}
+
+	if s.isAuthEnabled() {
+		if !s.isInferenceCredential(token) {
+			sr.Header().Set("WWW-Authenticate", `Bearer realm="ailoom-hub"`)
+			writeJSON(sr, http.StatusUnauthorized, map[string]string{
+				"error": "unauthorized: valid API key or admin session required",
+			})
+			return
+		}
+		if sess, ok := s.lookupAdminSession(token); ok {
+			if user, uok := s.store.FindUser(sess.Username); uok && user.MustChangePassword {
+				writeJSON(sr, http.StatusForbidden, map[string]any{
+					"error":                "password change required on first login",
+					"must_change_password": true,
 				})
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), ctxKeyAPIKey, rec))
-			if isInferencePath(path) {
-				sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-				next.ServeHTTP(sr, r)
-				pTok, cTok, tTok := extractUsageTokens(sr.tail)
-				s.store.RecordAPIKeyUsage(rec.ID, sr.status >= 400, pTok, cTok, tTok)
+		}
+		if dynKey != nil {
+			if dynKey.QPSLimit > 0 && !s.limiter.Allow(dynKey.ID, dynKey.QPSLimit) {
+				sr.Header().Set("Retry-After", "1")
+				writeJSON(sr, http.StatusTooManyRequests, map[string]string{
+					"error": fmt.Sprintf("rate limit exceeded: %d QPS", dynKey.QPSLimit),
+				})
 				return
 			}
+			r = r.WithContext(context.WithValue(r.Context(), ctxKeyAPIKey, *dynKey))
 		}
-		next.ServeHTTP(w, r)
-	})
+	}
+	next.ServeHTTP(sr, r)
 }
 
 func extractAPIKey(r *http.Request) string {

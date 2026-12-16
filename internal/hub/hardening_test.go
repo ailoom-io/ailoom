@@ -864,3 +864,88 @@ func TestHubNodeActionValidationRejectsBadParamsAndTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestLogsCaptureFilterAndPersist(t *testing.T) {
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c1","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}`))
+	}))
+	defer upSrv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "hub-state.json")
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+		Auth: config.AuthConfig{
+			APIKeys: []string{"root-token"},
+		},
+		Upstreams: []config.UpstreamConfig{
+			{Name: "up-log", BaseURL: upSrv.URL, Models: []string{"demo-model"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	_, keySecret := srv.store.CreateAPIKey("portal-app", 60, []string{"demo-model"})
+	handler := srv.authMiddleware(srv.adminMux)
+
+	// 1. Successful inference request (200)
+	okReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"demo-model","messages":[{"role":"user","content":"hi"}]}`))
+	okReq.Header.Set("Authorization", "Bearer "+keySecret)
+	handler.ServeHTTP(httptest.NewRecorder(), okReq)
+
+	// 2. Forbidden model request (403)
+	forbReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"other-model","messages":[{"role":"user","content":"hi"}]}`))
+	forbReq.Header.Set("Authorization", "Bearer "+keySecret)
+	handler.ServeHTTP(httptest.NewRecorder(), forbReq)
+
+	// 3. Query /api/v1/request-logs with filters (requires admin/root auth)
+	qReq := httptest.NewRequest(http.MethodGet, "/api/v1/request-logs?caller=portal-app&status=ok", nil)
+	qReq.Header.Set("Authorization", "Bearer root-token")
+	qRec := httptest.NewRecorder()
+	handler.ServeHTTP(qRec, qReq)
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/request-logs failed: %d %s", qRec.Code, qRec.Body.String())
+	}
+	var resp struct {
+		Logs  []RequestLogEntry `json:"logs"`
+		Total int               `json:"total"`
+	}
+	_ = json.Unmarshal(qRec.Body.Bytes(), &resp)
+	if resp.Total != 1 || len(resp.Logs) != 1 || resp.Logs[0].Model != "demo-model" || resp.Logs[0].TotalTokens != 12 {
+		t.Fatalf("unexpected filtered ok logs: %+v", resp)
+	}
+
+	// 4. Filter errors (>=400)
+	errReq := httptest.NewRequest(http.MethodGet, "/api/v1/request-logs?status=error", nil)
+	errReq.Header.Set("Authorization", "Bearer root-token")
+	errRec := httptest.NewRecorder()
+	handler.ServeHTTP(errRec, errReq)
+	var errResp struct {
+		Logs  []RequestLogEntry `json:"logs"`
+		Total int               `json:"total"`
+	}
+	_ = json.Unmarshal(errRec.Body.Bytes(), &errResp)
+	if errResp.Total != 1 || errResp.Logs[0].Status != http.StatusForbidden {
+		t.Fatalf("expected 1 403 error log, got %+v", errResp)
+	}
+
+	// 5. Restart Hub and verify access.jsonl reloaded both entries.
+	srv2, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		StateFile:      statePath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New restart: %v", err)
+	}
+	reloaded, total := srv2.reqLogs.Query(RequestLogFilter{Limit: 10})
+	if total != 2 || len(reloaded) != 2 {
+		t.Fatalf("expected 2 persisted request logs after restart, got total=%d len=%d", total, len(reloaded))
+	}
+}

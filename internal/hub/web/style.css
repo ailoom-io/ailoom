@@ -772,3 +772,44 @@ input, select, textarea {
   align-items: center;
   gap: 6px;
 }
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  align-items: center;
+}
+.filter-bar input, .filter-bar select {
+  flex: 1 1 150px;
+  min-width: 130px;
+}
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.data-table th, .data-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.data-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.data-table tr:hover td {
+  background: rgba(59, 130, 246, 0.05);
+}
+.mono-cell {
+  font-family: var(--mono);
+  white-space: nowrap;
+}

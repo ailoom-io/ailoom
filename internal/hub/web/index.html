@@ -78,6 +78,7 @@
         <button class="nav-item" data-view="upstreams">Upstreams</button>
         <button class="nav-item" data-view="keys">API Keys</button>
         <button class="nav-item" data-view="playground">Playground</button>
+        <button class="nav-item" data-view="requests">Request Logs</button>
         <button class="nav-item" data-view="logs">System Logs</button>
       </nav>
 
@@ -287,7 +288,60 @@
           </div>
         </section>
 
-        <!-- 6. Hub & Agent Logs -->
+        <!-- 6. Gateway Request Logs -->
+        <section id="view-requests" class="view-pane hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Gateway Request Logs</h3>
+                <span class="hint">All /v1/* access history with caller, model, route target, status, latency &amp; tokens</span>
+              </div>
+              <span id="reqlog-total" class="badge badge-neutral">0 record(s)</span>
+            </div>
+            <div class="filter-bar">
+              <input id="reqlog-model" placeholder="Filter model / service..." />
+              <input id="reqlog-caller" placeholder="Filter API key / caller..." />
+              <select id="reqlog-status">
+                <option value="">All Status</option>
+                <option value="ok">OK (2xx/3xx)</option>
+                <option value="error">Errors (&gt;=400)</option>
+                <option value="4xx">4xx Client</option>
+                <option value="5xx">5xx Server</option>
+              </select>
+              <select id="reqlog-path">
+                <option value="">All Endpoints</option>
+                <option value="/v1/chat/completions">/v1/chat/completions</option>
+                <option value="/v1/completions">/v1/completions</option>
+                <option value="/v1/embeddings">/v1/embeddings</option>
+                <option value="/v1/rerank">/v1/rerank</option>
+                <option value="/v1/models">/v1/models</option>
+              </select>
+              <button id="reqlog-filter-btn" class="btn btn-primary">Filter</button>
+              <button id="reqlog-reset-btn" class="btn btn-secondary">Reset</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time (UTC)</th>
+                    <th>Status</th>
+                    <th>Caller / IP</th>
+                    <th>Model / Path</th>
+                    <th>Route Target / Error</th>
+                    <th>Latency</th>
+                    <th>Tokens (In/Out/Total)</th>
+                  </tr>
+                </thead>
+                <tbody id="reqlog-tbody">
+                  <tr><td colspan="7" class="empty-state">No gateway requests recorded yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="reqlog-pager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- 7. Hub & Agent Logs -->
         <section id="view-logs" class="view-pane hidden">
           <div class="panel">
             <div class="panel-header">

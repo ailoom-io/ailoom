@@ -297,9 +297,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var envelope struct {
-		Model string `json:"model"`
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
 	}
 	_ = json.Unmarshal(body, &envelope)
+	if meta := requestLogMetaFromContext(r.Context()); meta != nil {
+		meta.Model = envelope.Model
+		meta.Stream = envelope.Stream
+	}
 
 	// API Key 服务作用域校验
 	if rec, ok := apiKeyFromContext(r.Context()); ok && !isServiceAllowed(rec, envelope.Model) {
