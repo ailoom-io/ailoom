@@ -141,7 +141,7 @@ type Server struct {
 
 	alerts         *AlertManager
 	metrics        *MetricsCollector
-	reqLogs        *RequestLogStore
+	reqLogs        RequestLogger
 	endpointClient *http.Client
 
 	sessMu        sync.RWMutex
@@ -183,12 +183,49 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	store, err := NewStateStore(cfg.StateFile, cfg.Upstreams)
-	if err != nil {
-		_ = logger.Close()
-		return nil, err
+	accessLogPath := ""
+	if cfg.LogFile != "" {
+		accessLogPath = filepath.Join(filepath.Dir(cfg.LogFile), "access.jsonl")
+	} else if cfg.StateFile != "" {
+		accessLogPath = filepath.Join(filepath.Dir(cfg.StateFile), "access.jsonl")
+	}
+
+	var (
+		store   Store
+		reqLogs RequestLogger
+	)
+	dbPath := strings.TrimSpace(cfg.DBFile)
+	if dbPath == "" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(cfg.StateFile)), ".db") {
+		dbPath = strings.TrimSpace(cfg.StateFile)
+	}
+	switch {
+	case dbPath != "":
+		sq, err := NewSQLiteStore(dbPath, cfg.StateFile, accessLogPath, cfg.Upstreams)
+		if err != nil {
+			_ = logger.Close()
+			return nil, err
+		}
+		store = sq
+		reqLogs = sq
+	case strings.TrimSpace(cfg.StateFile) != "":
+		st, err := NewStateStore(cfg.StateFile, cfg.Upstreams)
+		if err != nil {
+			_ = logger.Close()
+			return nil, err
+		}
+		store = st
+		reqLogs = NewRequestLogStore(accessLogPath, requestLogMaxEntries)
+	default:
+		sq, err := NewSQLiteStore(":memory:", "", "", cfg.Upstreams)
+		if err != nil {
+			_ = logger.Close()
+			return nil, err
+		}
+		store = sq
+		reqLogs = sq
 	}
 	if err := seedInitialAdmin(store, cfg, logger); err != nil {
+		_ = store.Close()
 		_ = logger.Close()
 		return nil, err
 	}
@@ -200,12 +237,6 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	}
 	registry := NewRegistry()
 	alerts := NewAlertManager(store, logger, cfg.AlertWebhookURL)
-	accessLogPath := ""
-	if cfg.LogFile != "" {
-		accessLogPath = filepath.Join(filepath.Dir(cfg.LogFile), "access.jsonl")
-	} else if cfg.StateFile != "" {
-		accessLogPath = filepath.Join(filepath.Dir(cfg.StateFile), "access.jsonl")
-	}
 	s := &Server{
 		cfg:             cfg,
 		creds:           creds,
@@ -216,7 +247,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		loginLimiter:    newRateLimiter(),
 		alerts:          alerts,
 		metrics:         NewMetricsCollector(registry, store, alerts, logger),
-		reqLogs:         NewRequestLogStore(accessLogPath, requestLogMaxEntries),
+		reqLogs:         reqLogs,
 		endpointClient:  &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
 		adminSessions:   make(map[string]adminSession),
 		mux:             mux,
@@ -523,7 +554,7 @@ func seedInitialAdmin(store Store, cfg *config.HubConfig, logger *logging.Logger
 		}
 		return nil
 	}
-	if cfg.StateFile != "" {
+	if cfg.DBFile != "" || cfg.StateFile != "" {
 		seeded, err := store.EnsureInitialAdmin(defaultAdminUsername, defaultAdminPassword, true)
 		if err != nil {
 			return err
@@ -623,6 +654,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if !s.isAuthEnabled() {
 		s.logger.Warnf("auth is disabled; configure auth.api_keys or auth.admin_username/admin_password before exposing publicly")
 	}
+	defer s.store.Close()
 	defer s.logger.Close()
 
 	s.runCtxMu.Lock()

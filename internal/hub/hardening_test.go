@@ -949,3 +949,83 @@ func TestRequestLogsCaptureFilterAndPersist(t *testing.T) {
 		t.Fatalf("expected 2 persisted request logs after restart, got total=%d len=%d", total, len(reloaded))
 	}
 }
+
+func TestSQLiteStoreAutoMigrationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	legacyStatePath := filepath.Join(dir, "hub-state.json")
+	legacyAccessPath := filepath.Join(dir, "access.jsonl")
+	dbPath := filepath.Join(dir, "ailoom.db")
+
+	// 1. Seed legacy JSON state + JSONL access log.
+	legacy, err := NewStateStore(legacyStatePath, []config.UpstreamConfig{
+		{Name: "deepseek", BaseURL: "https://api.deepseek.com", APIKey: "sk-ds-123456", Models: []string{"deepseek-chat"}},
+	})
+	if err != nil {
+		t.Fatalf("NewStateStore: %v", err)
+	}
+	_, _ = legacy.EnsureInitialAdmin("admin", "MigratedPass!2026", false)
+	legacy.AddModel(RegisteredModel{Name: "gemma4", Version: "v1", Format: "gguf"})
+	legacy.SaveService(UnifiedService{
+		Name: "chat-default", Enabled: true,
+		Targets: []ServiceTarget{{Type: "upstream", TargetID: "deepseek", TargetModel: "deepseek-chat", Priority: 1, Weight: 100}},
+	})
+	_, keySecret := legacy.CreateAPIKey("legacy-app", 60, []string{"chat-default"})
+
+	legacyLog := NewRequestLogStore(legacyAccessPath, 100)
+	legacyLog.Record(RequestLogEntry{
+		Method: "POST", Path: "/v1/chat/completions", Status: 200, LatencyMS: 120,
+		CallerType: "api_key", CallerName: "legacy-app", Model: "chat-default", TotalTokens: 42,
+	})
+
+	// 2. Boot Hub with DBFile + legacy StateFile -> auto-migrates everything into SQLite.
+	srv1, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		DBFile:         dbPath,
+		StateFile:      legacyStatePath,
+		LogFile:        filepath.Join(dir, "hub.log"),
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New sqlite: %v", err)
+	}
+	if _, ok := srv1.store.VerifyUserPassword("admin", "MigratedPass!2026"); !ok {
+		t.Fatal("expected migrated admin password hash to verify in SQLite")
+	}
+	if _, ok := srv1.store.FindAPIKeyByHash(HashAPIKey(keySecret)); !ok {
+		t.Fatal("expected migrated API key to authenticate in SQLite")
+	}
+	if _, ok := srv1.store.FindServiceByName("chat-default"); !ok {
+		t.Fatal("expected migrated unified service in SQLite")
+	}
+	if len(srv1.store.ListModels()) != 1 || len(srv1.store.ListAllUpstreams()) != 1 {
+		t.Fatalf("expected migrated model and upstream, got models=%d upstreams=%d", len(srv1.store.ListModels()), len(srv1.store.ListAllUpstreams()))
+	}
+	logs, total := srv1.reqLogs.Query(RequestLogFilter{Model: "chat-default", Status: "ok"})
+	if total != 1 || len(logs) != 1 || logs[0].TotalTokens != 42 {
+		t.Fatalf("expected migrated request log in SQLite, got total=%d logs=%+v", total, logs)
+	}
+	// Record one more error log directly into SQLite and close.
+	srv1.reqLogs.Record(RequestLogEntry{
+		Method: "POST", Path: "/v1/chat/completions", Status: 403, LatencyMS: 3,
+		CallerType: "api_key", CallerName: "legacy-app", Model: "forbidden-model", Error: "not authorized",
+	})
+	_ = srv1.store.Close()
+	_ = srv1.logger.Close()
+
+	// 3. Re-open SQLite DB without legacy files -> all data + SQL-filtered logs persist.
+	srv2, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		DBFile:         dbPath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New sqlite reopen: %v", err)
+	}
+	defer srv2.store.Close()
+	errLogs, errTotal := srv2.reqLogs.Query(RequestLogFilter{Status: "4xx", Caller: "legacy-app"})
+	if errTotal != 1 || len(errLogs) != 1 || errLogs[0].Status != 403 {
+		t.Fatalf("expected persisted 403 SQLite log, got total=%d logs=%+v", errTotal, errLogs)
+	}
+}

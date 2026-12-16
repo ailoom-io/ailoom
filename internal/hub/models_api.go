@@ -105,6 +105,9 @@ func detectSourceType(rawURL string) string {
 }
 
 func (s *Server) hubModelsDir() string {
+	if s.cfg.DBFile != "" {
+		return filepath.Join(filepath.Dir(s.cfg.DBFile), "models")
+	}
 	if s.cfg.StateFile != "" {
 		return filepath.Join(filepath.Dir(s.cfg.StateFile), "models")
 	}

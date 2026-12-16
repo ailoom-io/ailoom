@@ -8,7 +8,7 @@
   "edge_overflow_enabled": true,
   "edge_overflow_util_percent": 80,
   "log_file": "logs/hub.log",
-  "state_file": "data/hub_state.json",
+  "db_file": "data/ailoom.db",
   "tls": {
     "mode": "tls",
     "ca_cert_file": "certs/ca.crt",

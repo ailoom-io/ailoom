@@ -63,6 +63,8 @@ type Store interface {
 	SetAlertWebhookURL(rawURL string)
 	ListAlerts() []Alert
 	SaveAlerts(alerts []Alert)
+
+	Close() error
 }
 
 var _ Store = (*StateStore)(nil)
@@ -203,6 +205,8 @@ func (s *StateStore) saveLocked() {
 	}
 	_ = os.Rename(tmpPath, s.filePath)
 }
+
+func (s *StateStore) Close() error { return nil }
 
 func shortRandID() string {
 	var b [4]byte

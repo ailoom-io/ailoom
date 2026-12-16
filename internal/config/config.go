@@ -40,7 +40,8 @@ type HubConfig struct {
 	EdgeOverflowEnabled     *bool            `json:"edge_overflow_enabled,omitempty"`      // 默认 true
 	EdgeOverflowUtilPercent int              `json:"edge_overflow_util_percent,omitempty"` // 默认 80
 	LogFile                 string           `json:"log_file,omitempty"`
-	StateFile               string           `json:"state_file,omitempty"`
+	DBFile                  string           `json:"db_file,omitempty"`    // 默认 data/ailoom.db（嵌入式 SQLite，WAL 模式）
+	StateFile               string           `json:"state_file,omitempty"` // 旧版 JSON 状态文件；首次启动存在时自动无损迁入 db_file
 	AlertWebhookURL         string           `json:"alert_webhook_url,omitempty"` // 告警外发 Webhook（支持飞书/钉钉/企业微信/Slack/通用 HTTP）
 	TLS                     security.Config  `json:"tls"`
 	Auth                    AuthConfig       `json:"auth,omitempty"`
@@ -188,6 +189,9 @@ func LoadHubConfig(path string) (*HubConfig, error) {
 	if cfg.EdgeOverflowEnabled == nil {
 		enabled := true
 		cfg.EdgeOverflowEnabled = &enabled
+	}
+	if cfg.DBFile == "" {
+		cfg.DBFile = "data/ailoom.db"
 	}
 	if cfg.StateFile == "" {
 		cfg.StateFile = "data/hub-state.json"

@@ -62,6 +62,14 @@ type RequestLogFilter struct {
 	Offset int
 }
 
+// RequestLogger 抽象网关请求访问日志的写入与多维查询接口（支持 SQLite 与 JSONL 两种实现）。
+type RequestLogger interface {
+	Record(e RequestLogEntry)
+	Query(f RequestLogFilter) (items []RequestLogEntry, total int)
+}
+
+var _ RequestLogger = (*RequestLogStore)(nil)
+
 // RequestLogStore 用内存环形队列（最新在前，上限 2000 条）+ 独立 JSONL 追加文件持久化网关访问记录。
 type RequestLogStore struct {
 	mu       sync.RWMutex
