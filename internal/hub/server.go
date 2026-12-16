@@ -246,7 +246,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		limiter:         newRateLimiter(),
 		loginLimiter:    newRateLimiter(),
 		alerts:          alerts,
-		metrics:         NewMetricsCollector(registry, store, alerts, logger),
+		metrics:         NewMetricsCollector(registry, store, alerts, logger, cfg.EffectiveLatencySLAMs()),
 		reqLogs:         reqLogs,
 		endpointClient:  &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
 		adminSessions:   make(map[string]adminSession),

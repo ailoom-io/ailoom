@@ -35,6 +35,7 @@ type HubConfig struct {
 	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
 	DeploymentTimeoutSec int    `json:"deployment_timeout_sec,omitempty"` // 等待节点部署回执的超时
 	CircuitBreakerSec    int    `json:"circuit_breaker_sec,omitempty"`    // 节点路由失败后的熔断窗口
+	LatencySLAMs         *int   `json:"latency_sla_ms,omitempty"`         // 推理首字延迟（TTFT）P95 告警阈值（ms），默认 5000，设 0 关闭
 	// 边端溢出：edge 节点平均 GPU 利用率达到阈值时，其候选被排到 cloud 之后（降权而非剔除），
 	// 让边端算力吃满后自动把峰值流量让给云端。
 	EdgeOverflowEnabled     *bool            `json:"edge_overflow_enabled,omitempty"`      // 默认 true
@@ -197,6 +198,17 @@ func LoadHubConfig(path string) (*HubConfig, error) {
 		cfg.StateFile = "data/hub-state.json"
 	}
 	return &cfg, nil
+}
+
+// EffectiveLatencySLAMs 返回推理 TTFT P95 告警阈值（毫秒）；<=0 表示关闭该告警。
+func (c *HubConfig) EffectiveLatencySLAMs() int64 {
+	if c.LatencySLAMs == nil {
+		return 5000
+	}
+	if *c.LatencySLAMs <= 0 {
+		return 0
+	}
+	return int64(*c.LatencySLAMs)
 }
 
 // EdgeOverflowUtil 返回边端溢出降权阈值（百分比）；<=0 表示关闭溢出降权。

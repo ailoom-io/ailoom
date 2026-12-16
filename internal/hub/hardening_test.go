@@ -1029,3 +1029,49 @@ func TestSQLiteStoreAutoMigrationAndPersistence(t *testing.T) {
 		t.Fatalf("expected persisted 403 SQLite log, got total=%d logs=%+v", errTotal, errLogs)
 	}
 }
+
+func TestTTFTLatencySLAAndAntiRefireSpam(t *testing.T) {
+	// 1. Default SLA is 5000ms; 0 disables alerting.
+	cfg := &config.HubConfig{}
+	if got := cfg.EffectiveLatencySLAMs(); got != 5000 {
+		t.Fatalf("expected default TTFT SLA 5000ms, got %d", got)
+	}
+	zero := 0
+	cfg.LatencySLAMs = &zero
+	if got := cfg.EffectiveLatencySLAMs(); got != 0 {
+		t.Fatalf("expected disabled SLA 0, got %d", got)
+	}
+
+	// 2. Breaching SLA fires ONCE (no refire spam on repeated ticks) and resolves cleanly when latency recovers.
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		TLS:            security.Config{Mode: security.ModeInsecure},
+	})
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer srv.store.Close()
+
+	for i := 0; i < 25; i++ {
+		srv.metrics.RecordLatency("gemma4", "node:edge-gpu-01", 6200, true)
+	}
+	srv.metrics.evaluateLatencySLA()
+	srv.metrics.evaluateLatencySLA()
+	srv.metrics.evaluateLatencySLA()
+
+	alerts := srv.alerts.List()
+	if len(alerts) != 1 || alerts[0].Category != AlertLatencySLA || alerts[0].Status != "firing" || alerts[0].Count != 1 {
+		t.Fatalf("expected single firing TTFT alert with count=1 (no spam), got %+v", alerts)
+	}
+
+	// Push fast TTFT samples so P95 drops below 5000ms -> resolves alert.
+	for i := 0; i < 500; i++ {
+		srv.metrics.RecordLatency("gemma4", "node:edge-gpu-01", 400, true)
+	}
+	srv.metrics.evaluateLatencySLA()
+	alerts = srv.alerts.List()
+	if len(alerts) != 1 || alerts[0].Status != "resolved" {
+		t.Fatalf("expected TTFT SLA alert resolved after recovery, got %+v", alerts)
+	}
+}

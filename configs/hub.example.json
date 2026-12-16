@@ -5,6 +5,7 @@
   "heartbeat_interval_sec": 15,
   "deployment_timeout_sec": 90,
   "circuit_breaker_sec": 60,
+  "latency_sla_ms": 5000,
   "edge_overflow_enabled": true,
   "edge_overflow_util_percent": 80,
   "log_file": "logs/hub.log",

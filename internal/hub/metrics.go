@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	metricsSampleInterval = 15 * time.Second // 采样周期
-	metricsHistoryPoints  = 120              // 15s × 120 = 最近 30 分钟
-	latencyWindowSize     = 500              // 时延环形窗口长度
-	latencySLAMillis      = 3000             // 推理 P95 时延 SLA
-	gpuOverloadPercent    = 90.0             // GPU 过载阈值
-	gpuOverloadStreak     = 3                // 连续 3 个采样点超阈值才告警
-	latencySLASampleMin   = 20               // 少于该样本数不做 SLA 判定
+	metricsSampleInterval   = 15 * time.Second // 采样周期
+	metricsHistoryPoints    = 120              // 15s × 120 = 最近 30 分钟
+	latencyWindowSize       = 500              // 时延环形窗口长度
+	defaultLatencySLAMillis = 5000             // 推理首字延迟（TTFT）P95 默认 SLA（5s）
+	gpuOverloadPercent      = 90.0             // GPU 过载阈值
+	gpuOverloadStreak       = 3                // 连续 3 个采样点超阈值才告警
+	latencySLASampleMin     = 20               // 少于该样本数不做 SLA 判定
 )
 
 // nodeSample 是一个采样点上单个节点的聚合指标。
@@ -102,15 +102,22 @@ type MetricsCollector struct {
 	samples   []metricSample
 	latencies []latencySample
 	overload  map[string]int // nodeID → 连续过载采样次数
+	slaMs     int64          // TTFT P95 告警阈值（ms），<=0 关闭
+	slaFiring bool
 }
 
-func NewMetricsCollector(registry *Registry, store Store, alerts *AlertManager, logger *logging.Logger) *MetricsCollector {
+func NewMetricsCollector(registry *Registry, store Store, alerts *AlertManager, logger *logging.Logger, slaMs ...int64) *MetricsCollector {
+	limit := int64(defaultLatencySLAMillis)
+	if len(slaMs) > 0 {
+		limit = slaMs[0]
+	}
 	return &MetricsCollector{
 		registry: registry,
 		store:    store,
 		alerts:   alerts,
 		logger:   logger,
 		overload: make(map[string]int),
+		slaMs:    limit,
 	}
 }
 
@@ -218,26 +225,40 @@ func (m *MetricsCollector) evaluateGPUOverload() {
 }
 
 func (m *MetricsCollector) evaluateLatencySLA() {
+	if m.slaMs <= 0 {
+		if m.slaFiring {
+			m.slaFiring = false
+			m.alerts.Resolve(AlertLatencySLA, "cluster")
+		}
+		return
+	}
 	summary := m.LatencySummary()
 	if summary.Samples < latencySLASampleMin {
 		return
 	}
-	if summary.P95 > latencySLAMillis {
-		m.alerts.Raise(AlertLatencySLA, "cluster", "warning",
-			fmt.Sprintf("inference P95 latency %dms exceeds SLA %dms (%d samples)", summary.P95, latencySLAMillis, summary.Samples))
+	if summary.P95 > m.slaMs {
+		// 仅在状态首次越限时触发一次告警，避免持续超限时每 15s 重复 refire 刷屏。
+		if !m.slaFiring {
+			m.slaFiring = true
+			m.alerts.Raise(AlertLatencySLA, "cluster", "warning",
+				fmt.Sprintf("inference TTFT P95 latency %dms exceeds SLA %dms (%d samples)", summary.P95, m.slaMs, summary.Samples))
+		}
 		return
 	}
-	m.alerts.Resolve(AlertLatencySLA, "cluster")
+	if m.slaFiring {
+		m.slaFiring = false
+		m.alerts.Resolve(AlertLatencySLA, "cluster")
+	}
 }
 
 func (m *MetricsCollector) LatencySummary() latencySummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return latencySummaryLocked(m.latencies)
+	return latencySummaryLocked(m.latencies, m.slaMs)
 }
 
-func latencySummaryLocked(samples []latencySample) latencySummary {
-	summary := latencySummary{Samples: len(samples), SLAMs: latencySLAMillis}
+func latencySummaryLocked(samples []latencySample, slaMs int64) latencySummary {
+	summary := latencySummary{Samples: len(samples), SLAMs: slaMs}
 	if len(samples) == 0 {
 		return summary
 	}
@@ -252,7 +273,7 @@ func latencySummaryLocked(samples []latencySample) latencySummary {
 	summary.P95 = percentile(values, 95)
 	summary.P99 = percentile(values, 99)
 	summary.Avg = sum / int64(len(values))
-	summary.Breached = summary.Samples >= latencySLASampleMin && summary.P95 > latencySLAMillis
+	summary.Breached = slaMs > 0 && summary.Samples >= latencySLASampleMin && summary.P95 > slaMs
 	return summary
 }
 
@@ -275,7 +296,7 @@ func (m *MetricsCollector) Snapshot() metricsSnapshot {
 	m.mu.Lock()
 	samples := make([]metricSample, len(m.samples))
 	copy(samples, m.samples)
-	latency := latencySummaryLocked(m.latencies)
+	latency := latencySummaryLocked(m.latencies, m.slaMs)
 	m.mu.Unlock()
 
 	snapshot := metricsSnapshot{

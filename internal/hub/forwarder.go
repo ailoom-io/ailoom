@@ -131,9 +131,15 @@ func (s *Server) forwardHTTPUpstream(w http.ResponseWriter, r *http.Request, ep 
 
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 4096)
+	var ttftMs int64
+	ttftRecorded := false
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if !ttftRecorded {
+				ttftMs = time.Since(start).Milliseconds()
+				ttftRecorded = true
+			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				break
 			}
@@ -145,7 +151,10 @@ func (s *Server) forwardHTTPUpstream(w http.ResponseWriter, r *http.Request, ep 
 			break
 		}
 	}
-	s.recordLatency(model, metricTarget, time.Since(start).Milliseconds(), resp.StatusCode < 500)
+	if !ttftRecorded {
+		ttftMs = time.Since(start).Milliseconds()
+	}
+	s.recordLatency(model, metricTarget, ttftMs, resp.StatusCode < 500)
 	if s.logger != nil {
 		s.logger.Infof("routing model=%s → %s status=%d", model, metricTarget, resp.StatusCode)
 	}
@@ -211,6 +220,8 @@ candidateLoop:
 
 		flusher, _ := w.(http.Flusher)
 		headerWritten := false
+		var ttftMs int64
+		ttftRecorded := false
 
 		for {
 			select {
@@ -254,6 +265,10 @@ candidateLoop:
 						flusher.Flush()
 					}
 				case *ailoomv1.InferenceAgentFrame_OutputChunk:
+					if len(p.OutputChunk) > 0 && !ttftRecorded {
+						ttftMs = time.Since(attemptStart).Milliseconds()
+						ttftRecorded = true
+					}
 					if !headerWritten {
 						w.Header().Set("X-AILoom-Node-ID", nodeID)
 						if cand.InstanceID != "" {
@@ -274,7 +289,10 @@ candidateLoop:
 						s.recordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), false)
 						continue candidateLoop
 					}
-					s.recordLatency(model, metricTarget, time.Since(attemptStart).Milliseconds(), endErr == "")
+					if !ttftRecorded {
+						ttftMs = time.Since(attemptStart).Milliseconds()
+					}
+					s.recordLatency(model, metricTarget, ttftMs, endErr == "")
 					return true, ""
 				}
 			}
