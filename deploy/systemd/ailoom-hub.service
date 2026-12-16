@@ -1,0 +1,15 @@
+[Unit]
+Description=AILoom Hub Control Plane & Unified AI Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ailoom
+ExecStart=/opt/ailoom/ailoom-hub -config /opt/ailoom/configs/hub.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

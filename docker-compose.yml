@@ -1,0 +1,16 @@
+services:
+  ailoom-hub:
+    build:
+      context: .
+      target: hub
+    container_name: ailoom-hub
+    restart: unless-stopped
+    ports:
+      - "9800:9800"
+      - "9443:9443"
+    volumes:
+      - ./configs:/opt/ailoom/configs:ro
+      - ./certs:/opt/ailoom/certs:ro
+      - ./data:/opt/ailoom/data
+      - ./logs:/opt/ailoom/logs
+    command: ["-config", "/opt/ailoom/configs/hub.json"]

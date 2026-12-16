@@ -1,0 +1,15 @@
+[Unit]
+Description=AILoom Compute Node Agent (Outbound mTLS gRPC Tunnel)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ailoom
+ExecStart=/opt/ailoom/ailoom-agent -config /opt/ailoom/configs/agent.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
