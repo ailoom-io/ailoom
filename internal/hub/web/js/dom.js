@@ -60,3 +60,42 @@ export function formatBytes(n) {
   }
   return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
+
+// copyToClipboard 兼容 HTTPS/localhost（Clipboard API）以及局域网 HTTP（textarea 回退），并提供按钮反馈。
+export async function copyToClipboard(text, btn) {
+  if (!text) return false;
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (_) {}
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (_) {
+      ok = false;
+    }
+  }
+  if (btn) {
+    const orig = btn.dataset.origText || btn.textContent;
+    btn.dataset.origText = orig;
+    btn.textContent = ok ? "Copied!" : "Copy failed";
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = orig;
+    }, 1500);
+  }
+  return ok;
+}

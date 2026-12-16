@@ -1,6 +1,9 @@
-import { $, badge } from "./dom.js";
+import { $, badge, copyToClipboard } from "./dom.js";
 import { apiFetch } from "./api.js";
 import { state, slicePage, triggerRefresh } from "./state.js";
+
+// 仅在当前浏览器标签页内存中临时保存刚签发的明文 Key（刷新即销毁，绝不落盘），方便生成后在列表中再次复制。
+const sessionKeySecrets = new Map();
 
 export function renderServices(services) {
   const box = $("services-list");
@@ -167,11 +170,21 @@ export function renderAPIKeys(keys) {
 
     const right = document.createElement("div");
     right.className = "action-row";
+    const cachedSecret = sessionKeySecrets.get(k.id);
+    if (cachedSecret) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-secondary";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", () => copyToClipboard(cachedSecret, copyBtn));
+      right.appendChild(copyBtn);
+    }
     const delBtn = document.createElement("button");
     delBtn.className = "btn btn-danger";
     delBtn.textContent = "Revoke";
     delBtn.addEventListener("click", async () => {
       await apiFetch(`/api/v1/keys?id=${encodeURIComponent(k.id)}`, { method: "DELETE" });
+      sessionKeySecrets.delete(k.id);
       triggerRefresh();
     });
     right.appendChild(delBtn);
@@ -454,6 +467,7 @@ export function initServicesUpstreamsKeysEvents() {
       return;
     }
     if (data.secret) {
+      if (data.id) sessionKeySecrets.set(data.id, data.secret);
       $("new-key-value").textContent = data.secret;
       $("new-key-box").classList.remove("hidden");
     }
@@ -464,7 +478,7 @@ export function initServicesUpstreamsKeysEvents() {
 
   $("copy-new-key").addEventListener("click", () => {
     const value = $("new-key-value").textContent;
-    if (value && navigator.clipboard) navigator.clipboard.writeText(value);
+    copyToClipboard(value, $("copy-new-key"));
   });
 
   $("open-up-modal-btn").addEventListener("click", () => openUpModal(null));
