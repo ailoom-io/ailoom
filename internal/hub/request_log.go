@@ -106,7 +106,7 @@ type RequestLogger interface {
 	Record(e RequestLogEntry)
 	Query(f RequestLogFilter) (items []RequestLogEntry, total int)
 	KeyTokenUsageSince(keyID, sinceRFC3339 string) int64
-	UsageSummary(days int) UsageReport
+	UsageSummary(days int, keyID string) UsageReport
 }
 
 var _ RequestLogger = (*RequestLogStore)(nil)
@@ -317,8 +317,9 @@ func (r *RequestLogStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
 	return sum
 }
 
-func (r *RequestLogStore) UsageSummary(days int) UsageReport {
+func (r *RequestLogStore) UsageSummary(days int, keyID string) UsageReport {
 	days = normalizeUsageDays(days)
+	keyID = strings.TrimSpace(keyID)
 	now := time.Now().UTC()
 	sinceDate := now.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 	sinceTS := sinceDate + "T00:00:00Z"
@@ -337,6 +338,9 @@ func (r *RequestLogStore) UsageSummary(days int) UsageReport {
 	r.mu.RLock()
 	for _, e := range r.entries {
 		if !isInferencePath(e.Path) {
+			continue
+		}
+		if keyID != "" && e.CallerID != keyID {
 			continue
 		}
 		if e.CallerID != "" {
@@ -463,7 +467,8 @@ func (s *Server) handleUsageAnalytics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
-	report := s.reqLogs.UsageSummary(days)
+	keyID := strings.TrimSpace(r.URL.Query().Get("key_id"))
+	report := s.reqLogs.UsageSummary(days, keyID)
 	writeJSON(w, http.StatusOK, report)
 }
 

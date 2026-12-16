@@ -31,11 +31,16 @@ type Store interface {
 	RecordAPIKeyUsage(id string, failed bool, promptTokens, completionTokens, totalTokens int64)
 	RevokeAPIKey(id string) bool
 
-	// Node Enrollment Tokens
+	// Node Enrollment Tokens & Client Certificates
 	ListEnrollmentTokens() []EnrollmentToken
 	CreateEnrollmentToken(name, role string, maxUses int, ttl time.Duration) (EnrollmentToken, string)
 	ConsumeEnrollmentToken(tokenHash string) (EnrollmentToken, error)
+	ValidateEnrollmentToken(tokenHash string) (EnrollmentToken, error)
 	RevokeEnrollmentToken(id string) bool
+	RecordNodeCert(rec NodeCertRecord)
+	IsCertRevoked(serialHex string) bool
+	RevokeNodeCerts(nodeID, extraSerialHex string) int
+	ListNodeCerts() []NodeCertRecord
 
 	// Model Registry & Deployments
 	ListModels() []RegisteredModel
@@ -83,6 +88,7 @@ type persistentState struct {
 	Services        []UnifiedService        `json:"services,omitempty"`
 	APIKeys          []APIKeyRecord          `json:"api_keys"`
 	EnrollmentTokens []EnrollmentToken       `json:"enrollment_tokens,omitempty"`
+	NodeCerts        []NodeCertRecord        `json:"node_certs,omitempty"`
 	LegacyUpstreams  []config.UpstreamConfig `json:"upstreams,omitempty"` // 兼容读取旧版文件，加载后自动合并至 endpoints
 	Endpoints       []ExternalEndpoint      `json:"endpoints"`
 	Alerts          []Alert                 `json:"alerts"`

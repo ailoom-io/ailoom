@@ -143,11 +143,46 @@ func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	tok, err := s.store.ConsumeEnrollmentToken(HashAPIKey(req.Token))
+	tokenHash := HashAPIKey(req.Token)
+	// 先只读校验令牌，签发 CSR 成功后再真正扣减使用次数，避免格式错误的 CSR 浪费一次性令牌。
+	if _, err := s.store.ValidateEnrollmentToken(tokenHash); err != nil {
+		s.logger.Warnf("node enrollment rejected node=%q from %s: %v", req.NodeID, clientIP, err)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var (
+		signedCertPEM []byte
+		certRec       *NodeCertRecord
+	)
+	if caBundle != nil {
+		certPEM, signErr := security.SignClientCSR(caBundle, []byte(req.CSRPEM), req.NodeID, 365*24*time.Hour)
+		if signErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "CSR signing failed: " + signErr.Error()})
+			return
+		}
+		signedCertPEM = certPEM
+		if blk, _ := pem.Decode(certPEM); blk != nil {
+			if parsed, perr := x509.ParseCertificate(blk.Bytes); perr == nil {
+				certRec = &NodeCertRecord{
+					SerialHex: strings.ToLower(parsed.SerialNumber.Text(16)),
+					NodeID:    req.NodeID,
+					NotAfter:  parsed.NotAfter.UTC().Format(time.RFC3339),
+					Revoked:   false,
+					CreatedAt: time.Now().UTC().Format(time.RFC3339),
+				}
+			}
+		}
+	}
+
+	tok, err := s.store.ConsumeEnrollmentToken(tokenHash)
 	if err != nil {
 		s.logger.Warnf("node enrollment rejected node=%q from %s: %v", req.NodeID, clientIP, err)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
+	}
+	if certRec != nil {
+		s.store.RecordNodeCert(*certRec)
 	}
 
 	resp := map[string]any{
@@ -158,18 +193,36 @@ func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
 		"server_name": s.detectHubServerName(),
 	}
 	if caBundle != nil {
-		certPEM, signErr := security.SignClientCSR(caBundle, []byte(req.CSRPEM), req.NodeID, 365*24*time.Hour)
-		if signErr != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "CSR signing failed: " + signErr.Error()})
-			return
-		}
 		resp["ca_cert_pem"] = string(caBundle.CertPEM)
-		resp["client_cert_pem"] = string(certPEM)
+		resp["client_cert_pem"] = string(signedCertPEM)
 	}
 
 	s.logger.Infof("enrolled compute node=%s role=%s token_id=%s from %s (tls=%s)", req.NodeID, tok.Role, tok.ID, clientIP, tlsMode)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleRevokeNode revokes all client certificates belonging to nodeID and immediately terminates
+// any live gRPC streams for that node.
+func (s *Server) handleRevokeNode(w http.ResponseWriter, r *http.Request, nodeID string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
+		return
+	}
+	var liveSerial string
+	disconnected := false
+	if sess, ok := s.registry.Get(nodeID); ok {
+		liveSerial = sess.CertSerial()
+		sess.Kick()
+		disconnected = true
+	}
+	revokedCount := s.store.RevokeNodeCerts(nodeID, liveSerial)
+	s.logger.Warnf("revoked node=%s certs_revoked=%d disconnected=%v", nodeID, revokedCount, disconnected)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked_node":  nodeID,
+		"certs_revoked": revokedCount,
+		"disconnected":  disconnected,
+	})
 }
 
 func (s *Server) effectiveTLSMode() string {

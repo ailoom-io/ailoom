@@ -1,6 +1,6 @@
-import { $, copyToClipboard } from "./dom.js";
+import { $, copyToClipboard, showToast, bindInlineConfirm } from "./dom.js";
 import { apiFetch } from "./api.js";
-import { state, slicePage, navigateToView } from "./state.js";
+import { state, slicePage, navigateToView, triggerRefresh } from "./state.js";
 
 let openActionHelp = {}; // nodeId -> actionName
 
@@ -208,6 +208,9 @@ export function renderNodes(nodes) {
       card.appendChild(aSec);
     }
 
+    const footer = document.createElement("div");
+    footer.className = "action-row";
+    footer.style.justifyContent = "space-between";
     const logBtn = document.createElement("button");
     logBtn.className = "btn btn-ghost";
     logBtn.textContent = "Inspect Agent Logs →";
@@ -215,7 +218,21 @@ export function renderNodes(nodes) {
       $("log-source-select").value = "node:" + node.node_id;
       navigateToView("logs");
     });
-    card.appendChild(logBtn);
+    const revokeBtn = document.createElement("button");
+    revokeBtn.className = "btn btn-danger btn-xs";
+    revokeBtn.textContent = "Revoke Node";
+    bindInlineConfirm(revokeBtn, async () => {
+      const res = await apiFetch(`/api/v1/nodes/${encodeURIComponent(node.node_id)}/revoke`, { method: "POST" });
+      if (res.ok) {
+        showToast(`Revoked & disconnected node "${node.node_id}"`, "success");
+        triggerRefresh();
+      } else {
+        showToast("Failed to revoke node", "error");
+      }
+    }, "Confirm Revoke?");
+    footer.appendChild(logBtn);
+    footer.appendChild(revokeBtn);
+    card.appendChild(footer);
     box.appendChild(card);
   });
 }

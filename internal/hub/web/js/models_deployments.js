@@ -1,4 +1,4 @@
-import { $, badge, formatBytes, formatEngines } from "./dom.js";
+import { $, badge, formatBytes, formatEngines, showToast, bindInlineConfirm } from "./dom.js";
 import { apiFetch } from "./api.js";
 import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 
@@ -59,8 +59,9 @@ export function renderRegisteredModels(models) {
     const del = document.createElement("button");
     del.className = "btn btn-danger";
     del.textContent = "Delete";
-    del.addEventListener("click", async () => {
+    bindInlineConfirm(del, async () => {
       await apiFetch(`/api/v1/models?id=${encodeURIComponent(m.id)}`, { method: "DELETE" });
+      showToast(`Deleted model "${m.name}"`, "success");
       triggerRefresh();
     });
     actions.appendChild(del);

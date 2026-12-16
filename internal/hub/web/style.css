@@ -913,3 +913,123 @@ input, select, textarea {
 .progress-fill.danger {
   background: #ef4444;
 }
+
+.usage-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+@media (max-width: 960px) {
+  .usage-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Sidebar Group Labels */
+.nav-group-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  opacity: 0.7;
+  padding: 10px 12px 4px;
+  user-select: none;
+}
+
+.nav-group-label:first-child {
+  padding-top: 2px;
+}
+
+/* Clickable Overview KPI Cards */
+.stat-card.clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.stat-card.clickable:hover {
+  border-color: rgba(59, 130, 246, 0.6);
+  transform: translateY(-1px);
+}
+
+/* Overview Dual-Column Trends */
+.overview-trends-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+@media (max-width: 1080px) {
+  .overview-trends-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.usage-chart-compact {
+  height: 112px;
+}
+
+.usage-top-svcs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.usage-svc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--panel-elev);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.usage-svc-pill strong {
+  color: var(--text);
+}
+
+.inline-copy-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Inline Danger Confirm State */
+.btn-confirm-armed {
+  background: #dc2626 !important;
+  color: #fff !important;
+  border-color: #ef4444 !important;
+}
+
+/* Bottom-Right Subtle Toasts */
+.toast-host {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast-item {
+  background: #1e293b;
+  color: #f1f5f9;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-left: 3px solid #3b82f6;
+  border-radius: 8px;
+  padding: 9px 14px;
+  font-size: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.toast-item.toast-success { border-left-color: #10b981; }
+.toast-item.toast-error { border-left-color: #ef4444; }
+.toast-item.toast-out { opacity: 0; transform: translateY(6px); }

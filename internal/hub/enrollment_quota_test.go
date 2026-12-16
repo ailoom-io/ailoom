@@ -156,4 +156,111 @@ func TestAPIKeyTokenQuotaAndUsageAnalytics(t *testing.T) {
 	if report.TotalErrors != 1 {
 		t.Fatalf("expected 1 quota-rejected error in report, got %d", report.TotalErrors)
 	}
+
+	// 4. Verify per-key filtered usage endpoint GET /api/v1/usage?days=7&key_id=...
+	kreq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/usage?days=7&key_id="+issued.ID, nil)
+	kreq.Header.Set("Authorization", "Bearer "+rootKey)
+	kresp, err := http.DefaultClient.Do(kreq)
+	if err != nil || kresp.StatusCode != http.StatusOK {
+		t.Fatalf("per-key usage failed: err=%v status=%v", err, kresp)
+	}
+	var keyReport UsageReport
+	_ = json.NewDecoder(kresp.Body).Decode(&keyReport)
+	_ = kresp.Body.Close()
+	if keyReport.TotalTokens != 300 || len(keyReport.ByKey) != 1 || keyReport.ByKey[0].KeyID != issued.ID {
+		t.Fatalf("unexpected per-key usage report: %+v", keyReport)
+	}
+
+	// 5. Verify usage_daily survives request_logs pruning (immune to 100k cap)
+	if sq, ok := srv.store.(*SQLiteStore); ok {
+		if _, err := sq.db.Exec(`DELETE FROM request_logs`); err != nil {
+			t.Fatalf("delete request_logs: %v", err)
+		}
+		afterPrune := sq.UsageSummary(7, issued.ID)
+		if afterPrune.TotalTokens != 300 {
+			t.Fatalf("expected usage_daily to retain 300 tokens after request_logs prune, got %d", afterPrune.TotalTokens)
+		}
+	}
+}
+
+func TestStreamIncludeUsageAutoInjectedAndAccounted(t *testing.T) {
+	var sawIncludeUsage bool
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqObj map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&reqObj)
+		if opts, ok := reqObj["stream_options"].(map[string]any); ok {
+			if inc, ok := opts["include_usage"].(bool); ok && inc {
+				sawIncludeUsage = true
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockUpstream.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "stream.db")
+	rootKey := "sk-root-stream-test"
+	srv, err := New(&config.HubConfig{
+		GRPCListenAddr: "127.0.0.1:0",
+		HTTPListenAddr: "127.0.0.1:0",
+		DBFile:         dbPath,
+		TLS:            security.Config{Mode: security.ModeInsecure},
+		Auth:           config.AuthConfig{APIKeys: []string{rootKey}},
+		Upstreams: []config.UpstreamConfig{
+			{Name: "stream-up", BaseURL: mockUpstream.URL, Models: []string{"stream-model"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+	defer func() {
+		cancel()
+		_ = srv.store.Close()
+		_ = srv.logger.Close()
+	}()
+
+	var httpAddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if httpAddr = srv.HTTPAddr(); httpAddr != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	baseURL := "http://" + httpAddr
+
+	rec, secret := srv.store.CreateAPIKey("stream-app", 60, nil)
+	srv.store.UpdateAPIKeyLimits(rec.ID, 15, 0)
+
+	// Send streaming request WITHOUT stream_options -> Hub must inject include_usage=true
+	callStream := func() int {
+		r, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"stream-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		r.Header.Set("Authorization", "Bearer "+secret)
+		r.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("stream infer failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+		return res.StatusCode
+	}
+
+	if code := callStream(); code != http.StatusOK {
+		t.Fatalf("expected 200 on 1st stream call, got %d", code)
+	}
+	if !sawIncludeUsage {
+		t.Fatalf("expected Hub to auto-inject stream_options.include_usage=true")
+	}
+	time.Sleep(30 * time.Millisecond)
+	// 20 tokens consumed >= 15 daily limit -> 2nd stream call must be rejected with 429
+	if code := callStream(); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 2nd stream call after SSE token quota exceeded, got %d", code)
+	}
 }

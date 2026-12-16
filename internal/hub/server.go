@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-const Version = "0.2.4"
+const Version = "0.2.5"
 
 type ctxKeyType int
 
@@ -844,6 +844,10 @@ func (s *Server) handleNodeSubroutes(w http.ResponseWriter, r *http.Request) {
 	nodeID := parts[0]
 	if parts[1] == "logs" {
 		s.handleNodeLogs(w, r, nodeID)
+		return
+	}
+	if parts[1] == "revoke" {
+		s.handleRevokeNode(w, r, nodeID)
 		return
 	}
 	if parts[1] != "actions" {

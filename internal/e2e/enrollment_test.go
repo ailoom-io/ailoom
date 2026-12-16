@@ -95,6 +95,16 @@ func TestNodeEnrollmentTokenAndMTLSJoin(t *testing.T) {
 		t.Fatalf("unexpected enrollment response: %+v", created)
 	}
 
+	// 1b. Sending a bad CSR must NOT consume the single-use token
+	badReq, _ := http.NewRequest(http.MethodPost, hubURL+"/api/v1/nodes/enroll",
+		strings.NewReader(`{"token":"`+created.Token+`","node_id":"enrolled-gpu-01","csr_pem":"not-a-valid-csr"}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on bad CSR, got err=%v status=%v", err, badResp)
+	}
+	_ = badResp.Body.Close()
+
 	// 2. Run agent.Enroll to generate local key + CSR, get Hub-CA-signed cert, and write agent.json
 	agentDir := filepath.Join(tmpDir, "enrolled-agent")
 	res, err := agent.Enroll(ctx, agent.EnrollOptions{
@@ -158,5 +168,77 @@ func TestNodeEnrollmentTokenAndMTLSJoin(t *testing.T) {
 	}
 	if !connected {
 		t.Fatalf("enrolled agent did not connect to mTLS Hub within timeout")
+	}
+
+	// 5. CN spoofing check: same valid cert (CN=enrolled-gpu-01) claiming node_id=spoofed-node must be rejected
+	spoofCfg := *res.Config
+	spoofCfg.NodeID = "spoofed-node"
+	spoofAg, err := agent.New(&spoofCfg)
+	if err != nil {
+		t.Fatalf("init spoof agent: %v", err)
+	}
+	spoofCtx, spoofCancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	go func() { _ = spoofAg.Run(spoofCtx) }()
+	<-spoofCtx.Done()
+	spoofCancel()
+
+	// Verify spoofed-node never registered
+	nreq, _ := http.NewRequest(http.MethodGet, hubURL+"/api/v1/nodes", nil)
+	nreq.Header.Set("Authorization", "Bearer "+rootKey)
+	nresp, err := http.DefaultClient.Do(nreq)
+	if err == nil && nresp.StatusCode == http.StatusOK {
+		var payload struct {
+			Nodes []struct {
+				NodeID string `json:"node_id"`
+			} `json:"nodes"`
+		}
+		_ = json.NewDecoder(nresp.Body).Decode(&payload)
+		_ = nresp.Body.Close()
+		for _, n := range payload.Nodes {
+			if n.NodeID == "spoofed-node" {
+				t.Fatalf("spoofed-node was allowed to register despite cert CN mismatch")
+			}
+		}
+	}
+
+	// 6. Revoke node via POST /api/v1/nodes/enrolled-gpu-01/revoke -> immediately kicked & cannot reconnect
+	revReq, _ := http.NewRequest(http.MethodPost, hubURL+"/api/v1/nodes/enrolled-gpu-01/revoke", nil)
+	revReq.Header.Set("Authorization", "Bearer "+rootKey)
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil || revResp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke node failed: err=%v status=%v", err, revResp)
+	}
+	_ = revResp.Body.Close()
+
+	kicked := false
+	kickDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(kickDeadline) {
+		creq, _ := http.NewRequest(http.MethodGet, hubURL+"/api/v1/nodes", nil)
+		creq.Header.Set("Authorization", "Bearer "+rootKey)
+		cresp, err := http.DefaultClient.Do(creq)
+		if err == nil && cresp.StatusCode == http.StatusOK {
+			var payload struct {
+				Nodes []struct {
+					NodeID string `json:"node_id"`
+				} `json:"nodes"`
+			}
+			_ = json.NewDecoder(cresp.Body).Decode(&payload)
+			_ = cresp.Body.Close()
+			stillOnline := false
+			for _, n := range payload.Nodes {
+				if n.NodeID == "enrolled-gpu-01" {
+					stillOnline = true
+					break
+				}
+			}
+			if !stillOnline {
+				kicked = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !kicked {
+		t.Fatalf("revoked node was not disconnected from Hub within timeout")
 	}
 }

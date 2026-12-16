@@ -1,14 +1,19 @@
 package hub
 
 import (
+	"context"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	ailoomv1 "github.com/ailoom-io/ailoom/gen/go/ailoom/v1"
 	"github.com/ailoom-io/ailoom/internal/protocol"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -19,6 +24,39 @@ type tunnelService struct {
 	hub *Server
 }
 
+// verifyPeerNodeCert enforces mTLS identity binding (cert CN == node_id) and checks certificate revocation.
+// When running in insecure dev mode (no peer TLS certificate), verification is skipped.
+func (t *tunnelService) verifyPeerNodeCert(ctx context.Context, nodeID string) (string, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.AuthInfo == nil {
+		return "", nil
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return "", nil
+	}
+	var cert *x509.Certificate
+	if len(tlsInfo.State.VerifiedChains) > 0 && len(tlsInfo.State.VerifiedChains[0]) > 0 {
+		cert = tlsInfo.State.VerifiedChains[0][0]
+	} else if len(tlsInfo.State.PeerCertificates) > 0 {
+		cert = tlsInfo.State.PeerCertificates[0]
+	}
+	if cert == nil {
+		return "", nil
+	}
+	cn := strings.TrimSpace(cert.Subject.CommonName)
+	serialHex := strings.ToLower(cert.SerialNumber.Text(16))
+	if cn != nodeID {
+		t.hub.logger.Warnf("rejected node connection: cert CN=%q does not match claimed node_id=%q (serial=%s)", cn, nodeID, serialHex)
+		return "", status.Errorf(codes.PermissionDenied, "client certificate CN %q does not match node_id %q", cn, nodeID)
+	}
+	if t.hub.store.IsCertRevoked(serialHex) {
+		t.hub.logger.Warnf("rejected revoked node certificate: node=%q serial=%s", nodeID, serialHex)
+		return "", status.Errorf(codes.PermissionDenied, "client certificate for node %q has been revoked", nodeID)
+	}
+	return serialHex, nil
+}
+
 func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStreamServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -27,6 +65,11 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 	reg := first.GetRegister()
 	if reg == nil || reg.GetNodeId() == "" {
 		return status.Error(codes.InvalidArgument, "first control frame must be RegisterNodeRequest with non-empty node_id")
+	}
+
+	certSerial, err := t.verifyPeerNodeCert(stream.Context(), reg.GetNodeId())
+	if err != nil {
+		return err
 	}
 
 	role := "edge"
@@ -45,6 +88,9 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 	}
 
 	sess := t.hub.registry.RegisterControl(info, stream)
+	if certSerial != "" {
+		sess.SetCertSerial(certSerial)
+	}
 	t.hub.alerts.Resolve(AlertNodeOffline, info.NodeID)
 	t.hub.metrics.SampleNow()
 	defer func() {
@@ -71,13 +117,40 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 	t.hub.logger.Infof("node registered: id=%s version=%s actions=%d instances=%d",
 		info.NodeID, info.AgentVersion, len(info.Actions), len(info.Models))
 
-	for {
-		frame, err := stream.Recv()
-		if err == io.EOF {
-			return nil
+	type recvResult struct {
+		frame *ailoomv1.AgentControlFrame
+		err   error
+	}
+	recvCh := make(chan recvResult, 1)
+	go func() {
+		for {
+			frame, rerr := stream.Recv()
+			select {
+			case recvCh <- recvResult{frame: frame, err: rerr}:
+			case <-sess.Kicked():
+				return
+			case <-stream.Context().Done():
+				return
+			}
+			if rerr != nil {
+				return
+			}
 		}
-		if err != nil {
-			return err
+	}()
+
+	for {
+		var frame *ailoomv1.AgentControlFrame
+		select {
+		case <-sess.Kicked():
+			return status.Errorf(codes.PermissionDenied, "node %q session revoked by administrator", info.NodeID)
+		case res := <-recvCh:
+			if res.err == io.EOF {
+				return nil
+			}
+			if res.err != nil {
+				return res.err
+			}
+			frame = res.frame
 		}
 
 		switch p := frame.GetPayload().(type) {
@@ -122,6 +195,9 @@ func (t *tunnelService) InferenceStream(stream ailoomv1.TunnelService_InferenceS
 		return status.Errorf(codes.InvalidArgument, "missing %s metadata", NodeIDMetadataKey)
 	}
 	nodeID := vals[0]
+	if _, err := t.verifyPeerNodeCert(stream.Context(), nodeID); err != nil {
+		return err
+	}
 
 	sess, exists := t.hub.registry.Get(nodeID)
 	if !exists {
@@ -133,15 +209,40 @@ func (t *tunnelService) InferenceStream(stream ailoomv1.TunnelService_InferenceS
 
 	t.hub.logger.Infof("inference stream attached: node=%s", nodeID)
 
+	type inferRecv struct {
+		frame *ailoomv1.InferenceAgentFrame
+		err   error
+	}
+	recvCh := make(chan inferRecv, 1)
+	go func() {
+		for {
+			frame, rerr := stream.Recv()
+			select {
+			case recvCh <- inferRecv{frame: frame, err: rerr}:
+			case <-sess.Kicked():
+				return
+			case <-stream.Context().Done():
+				return
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
 	for {
-		frame, err := stream.Recv()
-		if err == io.EOF {
-			return nil
+		select {
+		case <-sess.Kicked():
+			return status.Errorf(codes.PermissionDenied, "node %q session revoked by administrator", nodeID)
+		case res := <-recvCh:
+			if res.err == io.EOF {
+				return nil
+			}
+			if res.err != nil {
+				return res.err
+			}
+			sess.DeliverInferenceFrame(res.frame)
 		}
-		if err != nil {
-			return err
-		}
-		sess.DeliverInferenceFrame(frame)
 	}
 }
 

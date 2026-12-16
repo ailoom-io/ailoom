@@ -71,6 +71,16 @@ type EnrollmentToken struct {
 	Revoked     bool   `json:"revoked,omitempty"`
 }
 
+// NodeCertRecord 记录由 Hub 签发或被吊销的节点 mTLS 客户端证书序列号。
+type NodeCertRecord struct {
+	SerialHex string `json:"serial_hex"`
+	NodeID    string `json:"node_id"`
+	NotAfter  string `json:"not_after,omitempty"`
+	Revoked   bool   `json:"revoked"`
+	RevokedAt string `json:"revoked_at,omitempty"`
+	CreatedAt string `json:"created_at"`
+}
+
 func cloneAPIKey(rec APIKeyRecord) APIKeyRecord {
 	if len(rec.AllowedServices) > 0 {
 		rec.AllowedServices = append([]string(nil), rec.AllowedServices...)
@@ -258,6 +268,31 @@ func (s *StateStore) CreateEnrollmentToken(name, role string, maxUses int, ttl t
 	return rec, secret
 }
 
+func (s *StateStore) ValidateEnrollmentToken(tokenHash string) (EnrollmentToken, error) {
+	if tokenHash == "" {
+		return EnrollmentToken{}, fmt.Errorf("enrollment token required")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, tok := range s.state.EnrollmentTokens {
+		if subtle.ConstantTimeCompare([]byte(tok.TokenHash), []byte(tokenHash)) != 1 {
+			continue
+		}
+		if tok.Revoked {
+			return EnrollmentToken{}, fmt.Errorf("enrollment token has been revoked")
+		}
+		if exp, err := time.Parse(time.RFC3339, tok.ExpiresAt); err == nil && now.After(exp) {
+			return EnrollmentToken{}, fmt.Errorf("enrollment token has expired")
+		}
+		if tok.MaxUses > 0 && tok.UsedCount >= tok.MaxUses {
+			return EnrollmentToken{}, fmt.Errorf("enrollment token usage limit reached")
+		}
+		return tok, nil
+	}
+	return EnrollmentToken{}, fmt.Errorf("invalid enrollment token")
+}
+
 func (s *StateStore) ConsumeEnrollmentToken(tokenHash string) (EnrollmentToken, error) {
 	if tokenHash == "" {
 		return EnrollmentToken{}, fmt.Errorf("enrollment token required")
@@ -298,6 +333,86 @@ func (s *StateStore) RevokeEnrollmentToken(id string) bool {
 		}
 	}
 	return false
+}
+
+func (s *StateStore) RecordNodeCert(rec NodeCertRecord) {
+	rec.SerialHex = strings.ToLower(strings.TrimSpace(rec.SerialHex))
+	if rec.SerialHex == "" {
+		return
+	}
+	if rec.CreatedAt == "" {
+		rec.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.NodeCerts {
+		if s.state.NodeCerts[i].SerialHex == rec.SerialHex {
+			s.state.NodeCerts[i] = rec
+			s.saveLocked()
+			return
+		}
+	}
+	s.state.NodeCerts = append(s.state.NodeCerts, rec)
+	s.saveLocked()
+}
+
+func (s *StateStore) IsCertRevoked(serialHex string) bool {
+	serialHex = strings.ToLower(strings.TrimSpace(serialHex))
+	if serialHex == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.state.NodeCerts {
+		if c.SerialHex == serialHex && c.Revoked {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *StateStore) RevokeNodeCerts(nodeID, extraSerialHex string) int {
+	now := time.Now().UTC().Format(time.RFC3339)
+	extraSerialHex = strings.ToLower(strings.TrimSpace(extraSerialHex))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	foundExtra := false
+	for i := range s.state.NodeCerts {
+		c := &s.state.NodeCerts[i]
+		if (nodeID != "" && c.NodeID == nodeID) || (extraSerialHex != "" && c.SerialHex == extraSerialHex) {
+			if c.SerialHex == extraSerialHex {
+				foundExtra = true
+			}
+			if !c.Revoked {
+				c.Revoked = true
+				c.RevokedAt = now
+				count++
+			}
+		}
+	}
+	if extraSerialHex != "" && !foundExtra {
+		s.state.NodeCerts = append(s.state.NodeCerts, NodeCertRecord{
+			SerialHex: extraSerialHex,
+			NodeID:    nodeID,
+			Revoked:   true,
+			RevokedAt: now,
+			CreatedAt: now,
+		})
+		count++
+	}
+	if count > 0 {
+		s.saveLocked()
+	}
+	return count
+}
+
+func (s *StateStore) ListNodeCerts() []NodeCertRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]NodeCertRecord, len(s.state.NodeCerts))
+	copy(out, s.state.NodeCerts)
+	return out
 }
 
 func normalizeNodeRole(role string) string {

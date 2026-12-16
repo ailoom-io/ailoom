@@ -60,10 +60,14 @@ func (p *pendingInference) close() {
 
 // NodeSession manages the active reverse gRPC streams for a single connected edge node.
 type NodeSession struct {
-	mu   sync.RWMutex
-	info protocol.NodeInfo
+	mu         sync.RWMutex
+	info       protocol.NodeInfo
+	certSerial string
 
 	activeInferences int64
+
+	kickOnce sync.Once
+	kickCh   chan struct{}
 
 	ctrlMu         sync.Mutex
 	ctrlStream     ailoomv1.TunnelService_ControlStreamServer
@@ -79,11 +83,35 @@ func newNodeSession(info protocol.NodeInfo, ctrlStream ailoomv1.TunnelService_Co
 	info.LastSeen = time.Now().UTC()
 	return &NodeSession{
 		info:              info,
+		kickCh:            make(chan struct{}),
 		ctrlStream:        ctrlStream,
 		pendingActions:    make(map[string]chan *ailoomv1.ActionResult),
 		pendingDeploys:    make(map[string]chan *ailoomv1.DeployResult),
 		pendingInferences: make(map[string]*pendingInference),
 	}
+}
+
+func (s *NodeSession) SetCertSerial(serial string) {
+	s.mu.Lock()
+	s.certSerial = serial
+	s.mu.Unlock()
+}
+
+func (s *NodeSession) CertSerial() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.certSerial
+}
+
+// Kick immediately signals the ControlStream and InferenceStream handlers to terminate with PermissionDenied.
+func (s *NodeSession) Kick() {
+	s.kickOnce.Do(func() {
+		close(s.kickCh)
+	})
+}
+
+func (s *NodeSession) Kicked() <-chan struct{} {
+	return s.kickCh
 }
 
 func (s *NodeSession) Info() protocol.NodeInfo {

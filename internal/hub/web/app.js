@@ -31,9 +31,9 @@ function switchView(name, extTitle, extPath) {
       $("ext-frame").setAttribute("src", extPath);
     }
   }
+  if (name === "overview") fetchUsageAnalytics();
   if (name === "logs") fetchLogs();
   if (name === "requests") fetchRequestLogs();
-  if (name === "keys") fetchUsageAnalytics();
 }
 
 function renderExtensions(exts) {
@@ -109,8 +109,8 @@ async function refreshAll() {
   renderMetrics(metrics);
   renderAlerts(state.alertsData);
   renderCurlSnippet(openAIModels.data || []);
+  if (state.currentView === "overview") fetchUsageAnalytics();
   if (state.currentView === "requests") fetchRequestLogs();
-  if (state.currentView === "keys") fetchUsageAnalytics();
 }
 
 async function checkAuthAndRefresh() {
@@ -147,6 +147,18 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 $("refresh-btn").addEventListener("click", checkAuthAndRefresh);
+
+// Global modal UX: press Esc or click backdrop to close any open modal dialog.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    document.querySelectorAll(".dialog-backdrop:not(.hidden)").forEach((el) => el.classList.add("hidden"));
+  }
+});
+document.querySelectorAll(".dialog-backdrop").forEach((backdrop) => {
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) backdrop.classList.add("hidden");
+  });
+});
 
 initAuthEvents();
 initOverviewEvents();

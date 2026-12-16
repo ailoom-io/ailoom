@@ -323,6 +323,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		meta.Model = envelope.Model
 		meta.Stream = envelope.Stream
 	}
+	// 流式聊天/补全请求默认自动注入 stream_options.include_usage=true，
+	// 以便 vLLM / LM Studio / Ollama / OpenAI 在尾帧返回 Token usage，确保配额与用量统计准确。
+	if envelope.Stream && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/completions") {
+		body = ensureStreamIncludeUsage(body)
+	}
 
 	// API Key 服务作用域校验
 	if rec, ok := apiKeyFromContext(r.Context()); ok && !isServiceAllowed(rec, envelope.Model) {
@@ -393,4 +398,30 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusBadGateway, map[string]string{"error": "all inference nodes failed: " + lastErr})
+}
+
+// ensureStreamIncludeUsage injects {"stream_options": {"include_usage": true}} into a streaming
+// OpenAI JSON payload if stream_options is not already set by the caller.
+func ensureStreamIncludeUsage(body []byte) []byte {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	if existing, ok := obj["stream_options"]; ok && existing != nil {
+		if m, ok := existing.(map[string]any); ok {
+			if _, has := m["include_usage"]; has {
+				return body
+			}
+			m["include_usage"] = true
+			if out, err := json.Marshal(obj); err == nil {
+				return out
+			}
+		}
+		return body
+	}
+	obj["stream_options"] = map[string]any{"include_usage": true}
+	if out, err := json.Marshal(obj); err == nil {
+		return out
+	}
+	return body
 }

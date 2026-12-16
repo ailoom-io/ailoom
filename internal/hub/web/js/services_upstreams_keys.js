@@ -1,6 +1,6 @@
-import { $, badge, copyToClipboard } from "./dom.js";
+import { $, badge, copyToClipboard, showToast, bindInlineConfirm } from "./dom.js";
 import { apiFetch } from "./api.js";
-import { state, slicePage, triggerRefresh } from "./state.js";
+import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 
 // 仅在当前浏览器标签页内存中临时保存刚签发的明文 Key（刷新即销毁，绝不落盘），方便生成后在列表中再次复制。
 const sessionKeySecrets = new Map();
@@ -42,6 +42,25 @@ export function renderServices(services) {
 
     const actions = document.createElement("div");
     actions.className = "action-row";
+    const testBtn = document.createElement("button");
+    testBtn.className = "btn btn-secondary";
+    testBtn.textContent = "Test";
+    testBtn.addEventListener("click", () => {
+      const sel = $("model-select");
+      if (sel) {
+        if (!Array.from(sel.options).some((o) => o.value === svc.name)) {
+          const opt = document.createElement("option");
+          opt.value = svc.name;
+          opt.textContent = svc.name;
+          sel.appendChild(opt);
+        }
+        sel.value = svc.name;
+      }
+      navigateToView("playground");
+      $("prompt-input")?.focus();
+    });
+    actions.appendChild(testBtn);
+
     const editBtn = document.createElement("button");
     editBtn.className = "btn btn-secondary";
     editBtn.textContent = "Edit";
@@ -51,8 +70,9 @@ export function renderServices(services) {
     const del = document.createElement("button");
     del.className = "btn btn-danger";
     del.textContent = "Delete";
-    del.addEventListener("click", async () => {
+    bindInlineConfirm(del, async () => {
       await apiFetch(`/api/v1/services?id=${encodeURIComponent(svc.id)}`, { method: "DELETE" });
+      showToast(`Deleted service "${svc.name}"`, "success");
       triggerRefresh();
     });
     actions.appendChild(del);
@@ -119,9 +139,10 @@ export function renderUnifiedUpstreams(items) {
     const del = document.createElement("button");
     del.className = "btn btn-danger";
     del.textContent = "Delete";
-    del.addEventListener("click", async () => {
+    bindInlineConfirm(del, async () => {
       const key = item.id ? `id=${encodeURIComponent(item.id)}` : `name=${encodeURIComponent(item.name)}`;
       await apiFetch(`/api/v1/upstreams?${key}`, { method: "DELETE" });
+      showToast(`Deleted upstream "${item.name}"`, "success");
       triggerRefresh();
     });
     actions.appendChild(del);
@@ -202,6 +223,13 @@ export function renderAPIKeys(keys) {
       copyBtn.addEventListener("click", () => copyToClipboard(cachedSecret, copyBtn));
       right.appendChild(copyBtn);
     }
+    const statsBtn = document.createElement("button");
+    statsBtn.type = "button";
+    statsBtn.className = "btn btn-secondary";
+    statsBtn.textContent = "Stats";
+    statsBtn.addEventListener("click", () => openKeyStatsModal(k));
+    right.appendChild(statsBtn);
+
     const quotaBtn = document.createElement("button");
     quotaBtn.type = "button";
     quotaBtn.className = "btn btn-secondary";
@@ -212,9 +240,10 @@ export function renderAPIKeys(keys) {
     const delBtn = document.createElement("button");
     delBtn.className = "btn btn-danger";
     delBtn.textContent = "Revoke";
-    delBtn.addEventListener("click", async () => {
+    bindInlineConfirm(delBtn, async () => {
       await apiFetch(`/api/v1/keys?id=${encodeURIComponent(k.id)}`, { method: "DELETE" });
       sessionKeySecrets.delete(k.id);
+      showToast(`Revoked API key "${k.name}"`, "success");
       triggerRefresh();
     });
     right.appendChild(delBtn);
@@ -507,6 +536,7 @@ export function initServicesUpstreamsKeysEvents() {
     if ($("key-daily-limit")) $("key-daily-limit").value = "0";
     if ($("key-monthly-limit")) $("key-monthly-limit").value = "0";
     closeKeyModal();
+    showToast(`Issued API key "${name}"`, "success");
     triggerRefresh();
   });
 
@@ -530,13 +560,42 @@ export function initServicesUpstreamsKeysEvents() {
         return;
       }
       closeQuotaModal();
+      showToast("API key quota updated", "success");
       triggerRefresh();
+    });
+  }
+
+  if ($("close-key-stats-btn")) {
+    $("close-key-stats-btn").addEventListener("click", closeKeyStatsModal);
+    $("ok-key-stats-btn").addEventListener("click", closeKeyStatsModal);
+    $("key-stats-days").addEventListener("change", () => {
+      if (activeStatsKey) loadKeyStats(activeStatsKey);
+    });
+    $("key-stats-view-logs-btn").addEventListener("click", () => {
+      if (!activeStatsKey) return;
+      const caller = activeStatsKey.name || activeStatsKey.id;
+      closeKeyStatsModal();
+      if ($("reqlog-caller")) $("reqlog-caller").value = caller;
+      navigateToView("requests");
     });
   }
 
   if ($("usage-days-select")) {
     $("usage-days-select").addEventListener("change", fetchUsageAnalytics);
     $("refresh-usage-btn").addEventListener("click", fetchUsageAnalytics);
+  }
+
+  const openGatewayGuide = () => $("gateway-guide-modal")?.classList.remove("hidden");
+  const closeGatewayGuide = () => $("gateway-guide-modal")?.classList.add("hidden");
+  if ($("open-gateway-guide-ov-btn")) $("open-gateway-guide-ov-btn").addEventListener("click", openGatewayGuide);
+  if ($("open-gateway-guide-key-btn")) $("open-gateway-guide-key-btn").addEventListener("click", openGatewayGuide);
+  if ($("open-gateway-guide-svc-btn")) $("open-gateway-guide-svc-btn").addEventListener("click", openGatewayGuide);
+  if ($("close-gateway-guide-btn")) $("close-gateway-guide-btn").addEventListener("click", closeGatewayGuide);
+  if ($("ok-gateway-guide-btn")) $("ok-gateway-guide-btn").addEventListener("click", closeGatewayGuide);
+  if ($("copy-curl-snippet-btn")) {
+    $("copy-curl-snippet-btn").addEventListener("click", () => {
+      copyToClipboard($("curl-snippet").textContent, $("copy-curl-snippet-btn"));
+    });
   }
 
   $("copy-new-key").addEventListener("click", () => {
@@ -617,6 +676,7 @@ export function initServicesUpstreamsKeysEvents() {
 }
 
 let editingQuotaKeyID = "";
+let activeStatsKey = null;
 
 function formatNum(n) {
   const num = Number(n || 0);
@@ -639,51 +699,34 @@ function closeQuotaModal() {
   $("key-quota-modal").classList.add("hidden");
 }
 
-export async function fetchUsageAnalytics() {
-  const summaryEl = $("usage-summary-row");
-  const chartEl = $("usage-daily-chart");
-  const svcsEl = $("usage-services-list");
-  if (!summaryEl || !chartEl || !svcsEl) return;
-  const days = parseInt($("usage-days-select")?.value || "7", 10) || 7;
+function openKeyStatsModal(k) {
+  activeStatsKey = k;
+  $("key-stats-title").textContent = `API Key Stats — ${k.name}`;
+  $("key-stats-modal").classList.remove("hidden");
+  loadKeyStats(k);
+}
+
+function closeKeyStatsModal() {
+  activeStatsKey = null;
+  $("key-stats-modal").classList.add("hidden");
+}
+
+async function loadKeyStats(k) {
+  const days = parseInt($("key-stats-days")?.value || "7", 10) || 7;
   try {
-    const res = await apiFetch(`/api/v1/usage?days=${days}`);
+    const res = await apiFetch(`/api/v1/usage?days=${days}&key_id=${encodeURIComponent(k.id)}`);
     if (!res.ok) return;
     const report = await res.json();
-    renderUsageAnalytics(report);
+    renderKeyStatsModal(k, report);
   } catch {
-    // ignore transient refresh errors
+    // ignore transient error
   }
 }
 
-function renderUsageAnalytics(report) {
-  const summaryEl = $("usage-summary-row");
-  const chartEl = $("usage-daily-chart");
-  const svcsEl = $("usage-services-list");
-  summaryEl.innerHTML = "";
+function renderDailyBars(chartEl, report) {
   chartEl.innerHTML = "";
-  svcsEl.innerHTML = "";
-
-  const errRate = report.total_requests > 0 ? ((report.total_errors / report.total_requests) * 100).toFixed(1) : "0.0";
-  [
-    ["Requests", formatNum(report.total_requests || 0)],
-    ["Total Tokens", formatNum(report.total_tokens || 0)],
-    ["Errors", `${report.total_errors || 0} (${errRate}%)`],
-    ["Active Keys", String((report.by_key || []).length)],
-  ].forEach(([label, val]) => {
-    const chip = document.createElement("div");
-    chip.className = "usage-stat-chip";
-    chip.textContent = label;
-    const strong = document.createElement("strong");
-    strong.textContent = val;
-    chip.appendChild(strong);
-    summaryEl.appendChild(chip);
-  });
-
   const daily = report.daily || [];
-  const maxMetric = Math.max(
-    1,
-    ...daily.map((d) => (report.total_tokens > 0 ? d.total_tokens : d.requests)),
-  );
+  const maxMetric = Math.max(1, ...daily.map((d) => (report.total_tokens > 0 ? d.total_tokens : d.requests)));
   daily.forEach((d) => {
     const metric = report.total_tokens > 0 ? d.total_tokens : d.requests;
     const pct = Math.max(2, Math.round((metric / maxMetric) * 100));
@@ -709,12 +752,68 @@ function renderUsageAnalytics(report) {
     col.appendChild(lbl);
     chartEl.appendChild(col);
   });
+}
+
+function renderKeyStatsModal(k, report) {
+  const summaryEl = $("key-stats-summary");
+  const quotaEl = $("key-stats-quota");
+  const chartEl = $("key-stats-chart");
+  const svcsEl = $("key-stats-services");
+  summaryEl.innerHTML = "";
+  quotaEl.innerHTML = "";
+  svcsEl.innerHTML = "";
+
+  const keyStat = (report.by_key || [])[0];
+  const todayTok = keyStat ? keyStat.daily_tokens : k.daily_tokens || 0;
+  const monthTok = keyStat ? keyStat.monthly_tokens : k.monthly_tokens || 0;
+  const errRate = report.total_requests > 0 ? ((report.total_errors / report.total_requests) * 100).toFixed(1) : "0.0";
+
+  [
+    ["Period Reqs", formatNum(report.total_requests || 0)],
+    ["Period Tokens", formatNum(report.total_tokens || 0)],
+    ["Errors", `${report.total_errors || 0} (${errRate}%)`],
+    ["Today", formatNum(todayTok)],
+    ["This Month", formatNum(monthTok)],
+  ].forEach(([label, val]) => {
+    const chip = document.createElement("div");
+    chip.className = "usage-stat-chip";
+    chip.textContent = label;
+    const strong = document.createElement("strong");
+    strong.textContent = val;
+    chip.appendChild(strong);
+    summaryEl.appendChild(chip);
+  });
+
+  if ((k.daily_token_limit || 0) > 0 || (k.monthly_token_limit || 0) > 0) {
+    const qWrap = document.createElement("div");
+    qWrap.className = "quota-bars";
+    const addBar = (label, used, limit) => {
+      if (!limit || limit <= 0) return;
+      const pct = Math.min(100, Math.round((used / limit) * 100));
+      const item = document.createElement("div");
+      item.className = "quota-bar-item";
+      item.textContent = `${label} Quota: ${formatNum(used)} / ${formatNum(limit)} (${pct}%)`;
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill" + (pct >= 100 ? " danger" : pct >= 80 ? " warn" : "");
+      fill.style.width = pct + "%";
+      track.appendChild(fill);
+      item.appendChild(track);
+      qWrap.appendChild(item);
+    };
+    addBar("Daily", todayTok, k.daily_token_limit || 0);
+    addBar("Monthly", monthTok, k.monthly_token_limit || 0);
+    quotaEl.appendChild(qWrap);
+  }
+
+  renderDailyBars(chartEl, report);
 
   const bySvc = report.by_service || [];
   if (!bySvc.length) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.textContent = "No inference usage recorded in this period.";
+    empty.textContent = "No inference calls recorded for this key in this period.";
     svcsEl.appendChild(empty);
     return;
   }
@@ -732,5 +831,65 @@ function renderUsageAnalytics(report) {
     left.appendChild(meta);
     row.appendChild(left);
     svcsEl.appendChild(row);
+  });
+}
+
+export async function fetchUsageAnalytics() {
+  const summaryEl = $("usage-summary-row");
+  const chartEl = $("usage-daily-chart");
+  const svcsEl = $("usage-services-list");
+  if (!summaryEl || !chartEl || !svcsEl) return;
+  const days = parseInt($("usage-days-select")?.value || "7", 10) || 7;
+  try {
+    const res = await apiFetch(`/api/v1/usage?days=${days}`);
+    if (!res.ok) return;
+    const report = await res.json();
+    renderUsageAnalytics(report);
+  } catch {
+    // ignore transient refresh errors
+  }
+}
+
+function renderUsageAnalytics(report) {
+  const summaryEl = $("usage-summary-row");
+  const chartEl = $("usage-daily-chart");
+  const svcsEl = $("usage-services-list");
+  summaryEl.innerHTML = "";
+  svcsEl.innerHTML = "";
+
+  const errRate = report.total_requests > 0 ? ((report.total_errors / report.total_requests) * 100).toFixed(1) : "0.0";
+  [
+    ["Reqs", formatNum(report.total_requests || 0)],
+    ["Tokens", formatNum(report.total_tokens || 0)],
+    ["Errors", `${report.total_errors || 0} (${errRate}%)`],
+    ["Keys", String((report.by_key || []).length)],
+  ].forEach(([label, val]) => {
+    const chip = document.createElement("div");
+    chip.className = "usage-stat-chip";
+    chip.textContent = label;
+    const strong = document.createElement("strong");
+    strong.textContent = val;
+    chip.appendChild(strong);
+    summaryEl.appendChild(chip);
+  });
+
+  renderDailyBars(chartEl, report);
+
+  const bySvc = report.by_service || [];
+  if (!bySvc.length) {
+    const pill = document.createElement("span");
+    pill.className = "hint";
+    pill.textContent = "No inference traffic in this period.";
+    svcsEl.appendChild(pill);
+    return;
+  }
+  bySvc.slice(0, 5).forEach((s) => {
+    const pill = document.createElement("span");
+    pill.className = "usage-svc-pill";
+    const strong = document.createElement("strong");
+    strong.textContent = s.service;
+    pill.appendChild(strong);
+    pill.appendChild(document.createTextNode(`${formatNum(s.total_tokens)} tok · ${formatNum(s.requests)} req`));
+    svcsEl.appendChild(pill);
   });
 }

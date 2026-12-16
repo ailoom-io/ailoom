@@ -70,13 +70,20 @@
       </div>
 
       <nav class="nav-list">
+        <div class="nav-group-label">Monitor</div>
         <button class="nav-item active" data-view="overview">Overview</button>
+
+        <div class="nav-group-label">Infrastructure</div>
         <button class="nav-item" data-view="nodes">Compute Nodes</button>
         <button class="nav-item" data-view="models">Models</button>
         <button class="nav-item" data-view="deployments">Deployments</button>
+
+        <div class="nav-group-label">Gateway</div>
         <button class="nav-item" data-view="services">Services</button>
         <button class="nav-item" data-view="upstreams">Upstreams</button>
         <button class="nav-item" data-view="keys">API Keys</button>
+
+        <div class="nav-group-label">Observability</div>
         <button class="nav-item" data-view="playground">Playground</button>
         <button class="nav-item" data-view="requests">Request Logs</button>
         <button class="nav-item" data-view="logs">System Logs</button>
@@ -107,31 +114,70 @@
         <!-- 1. Overview -->
         <section id="view-overview" class="view-pane">
           <div class="stats-grid">
-            <div class="stat-card"><div class="stat-label">Online Nodes</div><div id="stat-nodes" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Available Models</div><div id="stat-models" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Active Deployments</div><div id="stat-deployments" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Accelerators (GPU/NPU)</div><div id="stat-gpus" class="stat-value">0</div></div>
-            <div class="stat-card"><div class="stat-label">Avg GPU Utilization</div><div id="stat-gpu-util" class="stat-value">--</div></div>
-            <div class="stat-card"><div class="stat-label">TTFT P95 Latency</div><div id="stat-p95" class="stat-value">--</div></div>
+            <div class="stat-card clickable" data-nav="nodes" title="View Compute Nodes"><div class="stat-label">Online Nodes</div><div id="stat-nodes" class="stat-value">0</div></div>
+            <div class="stat-card clickable" data-nav="models" title="View Models"><div class="stat-label">Available Models</div><div id="stat-models" class="stat-value">0</div></div>
+            <div class="stat-card clickable" data-nav="deployments" title="View Deployments"><div class="stat-label">Active Deployments</div><div id="stat-deployments" class="stat-value">0</div></div>
+            <div class="stat-card clickable" data-nav="nodes" title="Inspect Accelerators"><div class="stat-label">Accelerators (GPU/NPU)</div><div id="stat-gpus" class="stat-value">0</div></div>
+            <div class="stat-card clickable" data-nav="nodes" title="Inspect GPU Load"><div class="stat-label">Avg GPU Utilization</div><div id="stat-gpu-util" class="stat-value">--</div></div>
+            <div class="stat-card clickable" data-nav="requests" title="Inspect Request Logs"><div class="stat-label">TTFT P95 Latency</div><div id="stat-p95" class="stat-value">--</div></div>
           </div>
+
+          <div class="overview-trends-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>GPU Utilization Trend</h3>
+                  <span id="gpu-chart-hint" class="hint">15s samples · last 30 min</span>
+                </div>
+              </div>
+              <svg id="gpu-chart" class="sparkline" viewBox="0 0 640 160" preserveAspectRatio="none"></svg>
+              <div id="gpu-legend" class="chart-legend"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>Gateway Usage Trend</h3>
+                  <span class="hint">Inference volume &amp; token consumption</span>
+                </div>
+                <div class="action-row">
+                  <select id="usage-days-select">
+                    <option value="7">7d</option>
+                    <option value="14">14d</option>
+                    <option value="30">30d</option>
+                  </select>
+                  <button id="refresh-usage-btn" class="btn btn-secondary btn-xs">Refresh</button>
+                </div>
+              </div>
+              <div id="usage-summary-row" class="usage-summary-row"></div>
+              <div id="usage-daily-chart" class="usage-chart usage-chart-compact"></div>
+              <div id="usage-services-list" class="usage-top-svcs"></div>
+            </div>
+          </div>
+
           <div class="panel">
-            <div class="panel-header"><h3>Unified Gateway Endpoints</h3></div>
+            <div class="panel-header">
+              <div>
+                <h3>Unified Gateway Endpoints</h3>
+                <span class="hint">Single OpenAI-compatible entry point across compute nodes, deployments &amp; upstreams</span>
+              </div>
+              <button id="open-gateway-guide-ov-btn" class="btn btn-secondary btn-xs">cURL Quickstart</button>
+            </div>
             <div class="kv-grid">
-              <div><span class="kv-label">OpenAI Unified Endpoint</span><code id="unified-endpoint">--</code></div>
+              <div>
+                <span class="kv-label">OpenAI Unified Endpoint</span>
+                <span class="inline-copy-row">
+                  <code id="unified-endpoint">--</code>
+                  <button id="copy-unified-endpoint-btn" type="button" class="btn btn-ghost btn-xs">Copy</button>
+                </span>
+              </div>
               <div><span class="kv-label">gRPC Reverse Tunnel</span><code id="stat-grpc">--</code></div>
               <div><span class="kv-label">3rd-Party Upstreams</span><span id="stat-upstreams">0</span></div>
               <div><span class="kv-label">Registered Models</span><span id="stat-reg-models">0</span></div>
               <div><span class="kv-label">External Endpoints (online/total)</span><span id="stat-endpoints">0 / 0</span></div>
             </div>
           </div>
-          <div class="panel">
-            <div class="panel-header">
-              <h3>GPU Utilization Trend</h3>
-              <span id="gpu-chart-hint" class="hint">15s samples · last 30 min</span>
-            </div>
-            <svg id="gpu-chart" class="sparkline" viewBox="0 0 640 160" preserveAspectRatio="none"></svg>
-            <div id="gpu-legend" class="chart-legend"></div>
-          </div>
+
           <div class="panel">
             <div class="panel-header">
               <h3>Alerts</h3>
@@ -205,7 +251,10 @@
                 <h3>Unified Services (Model Routing)</h3>
                 <span class="hint">Expose one unified model name and route with model-name rewrite, weights, and fallback across Deployments &amp; Upstreams</span>
               </div>
-              <button id="open-svc-modal-btn" class="btn btn-primary">+ New Service</button>
+              <div class="action-row">
+                <button id="open-gateway-guide-svc-btn" class="btn btn-secondary">Gateway cURL</button>
+                <button id="open-svc-modal-btn" class="btn btn-primary">+ New Service</button>
+              </div>
             </div>
             <div id="services-list" class="item-list"></div>
             <div id="services-pager" class="pager"></div>
@@ -227,15 +276,18 @@
           </div>
         </section>
 
-        <!-- 7. API Keys & Unified Gateway Access -->
+        <!-- 7. API Keys (Authentication) -->
         <section id="view-keys" class="view-pane hidden">
           <div class="panel">
             <div class="panel-header">
               <div>
                 <h3>API Keys (Authentication)</h3>
-                <span class="hint">Issue per-application Bearer keys with independent QPS rate limits for the unified OpenAI gateway</span>
+                <span class="hint">Issue per-application Bearer keys with independent QPS rate limits and daily/monthly token quotas</span>
               </div>
-              <button id="open-key-modal-btn" class="btn btn-primary">+ Issue API Key</button>
+              <div class="action-row">
+                <button id="open-gateway-guide-key-btn" class="btn btn-secondary">Gateway cURL</button>
+                <button id="open-key-modal-btn" class="btn btn-primary">+ Issue API Key</button>
+              </div>
             </div>
             <div id="new-key-box" class="new-key-box hidden">
               <div class="hint">Copy this key now — it is shown only once and stored as a SHA-256 hash.</div>
@@ -246,37 +298,6 @@
             </div>
             <div id="keys-list" class="item-list"></div>
             <div id="keys-pager" class="pager"></div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-header">
-              <div>
-                <h3>Usage Analytics</h3>
-                <span class="hint">Inference requests &amp; token consumption across API keys and unified services</span>
-              </div>
-              <div class="action-row">
-                <select id="usage-days-select">
-                  <option value="7">Last 7 Days</option>
-                  <option value="14">Last 14 Days</option>
-                  <option value="30">Last 30 Days</option>
-                </select>
-                <button id="refresh-usage-btn" class="btn btn-secondary btn-xs">Refresh</button>
-              </div>
-            </div>
-            <div id="usage-summary-row" class="usage-summary-row"></div>
-            <div id="usage-daily-chart" class="usage-chart"></div>
-            <div class="sub-section-title" style="margin-top:14px;">Top Services / Models</div>
-            <div id="usage-services-list" class="item-list"></div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-header">
-              <div>
-                <h3>Unified External Service Gateway</h3>
-                <span class="hint">All sources (Upstreams → Compute Nodes / Deployments → External Endpoints) are exposed under one OpenAI API with one API Key</span>
-              </div>
-            </div>
-            <pre id="curl-snippet" class="terminal terminal-sm"></pre>
           </div>
         </section>
 
@@ -790,6 +811,49 @@
     </div>
   </div>
 
+  <!-- Per-API-Key Usage Statistics Modal -->
+  <div id="key-stats-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card dialog-card-wide">
+      <div class="dialog-header">
+        <h3 id="key-stats-title">API Key Usage</h3>
+        <div class="action-row">
+          <select id="key-stats-days">
+            <option value="7">Last 7 Days</option>
+            <option value="14">Last 14 Days</option>
+            <option value="30">Last 30 Days</option>
+          </select>
+          <button id="close-key-stats-btn" type="button" class="btn btn-ghost">✕</button>
+        </div>
+      </div>
+      <div id="key-stats-summary" class="usage-summary-row"></div>
+      <div id="key-stats-quota"></div>
+      <div id="key-stats-chart" class="usage-chart"></div>
+      <div class="sub-section-title">Services / Models Used</div>
+      <div id="key-stats-services" class="item-list" style="max-height:170px;overflow-y:auto;"></div>
+      <div class="dialog-actions">
+        <button id="key-stats-view-logs-btn" type="button" class="btn btn-secondary">View Request Logs</button>
+        <button id="ok-key-stats-btn" type="button" class="btn btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unified Gateway Quickstart / cURL Modal -->
+  <div id="gateway-guide-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card dialog-card-wide">
+      <div class="dialog-header">
+        <h3>Unified External Service Gateway</h3>
+        <button id="close-gateway-guide-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <div class="hint">All sources (Unified Services → Compute Nodes / Deployments → External Upstreams) are exposed under one OpenAI-compatible API endpoint with a single API Key.</div>
+      <pre id="curl-snippet" class="terminal terminal-sm"></pre>
+      <div class="dialog-actions">
+        <button id="copy-curl-snippet-btn" type="button" class="btn btn-secondary">Copy cURL</button>
+        <button id="ok-gateway-guide-btn" type="button" class="btn btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-host" class="toast-host"></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

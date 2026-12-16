@@ -1,6 +1,6 @@
-import { $, badge, svgNode, SERIES_COLORS } from "./dom.js";
+import { $, badge, svgNode, SERIES_COLORS, copyToClipboard, showToast } from "./dom.js";
 import { apiFetch } from "./api.js";
-import { state, slicePage, triggerRefresh } from "./state.js";
+import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 
 export function renderStatus(s) {
   $("version-badge").textContent = "v" + (s.version || "dev");
@@ -199,5 +199,16 @@ export function initOverviewEvents() {
       return;
     }
     closeWebhookModal();
+    showToast("Alert webhook saved", "success");
   });
+
+  document.querySelectorAll(".stat-card.clickable[data-nav]").forEach((card) => {
+    card.addEventListener("click", () => navigateToView(card.dataset.nav));
+  });
+
+  if ($("copy-unified-endpoint-btn")) {
+    $("copy-unified-endpoint-btn").addEventListener("click", () => {
+      copyToClipboard($("unified-endpoint").textContent, $("copy-unified-endpoint-btn"));
+    });
+  }
 }
