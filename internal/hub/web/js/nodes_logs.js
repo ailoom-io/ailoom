@@ -2,6 +2,8 @@ import { $ } from "./dom.js";
 import { apiFetch } from "./api.js";
 import { state, slicePage, navigateToView } from "./state.js";
 
+let openActionHelp = {}; // nodeId -> actionName
+
 export function renderNodes(nodes) {
   const box = $("nodes-container");
   box.innerHTML = "";
@@ -112,21 +114,102 @@ export function renderNodes(nodes) {
       aSec.appendChild(t);
       const chips = document.createElement("div");
       chips.className = "action-chips";
+      const helpHost = document.createElement("div");
+
+      const renderHelpBox = (act) => {
+        helpHost.innerHTML = "";
+        if (!act) return;
+        const box = document.createElement("div");
+        box.className = "action-help-box";
+        const head = document.createElement("div");
+        head.className = "action-help-head";
+        const title = document.createElement("strong");
+        title.textContent = act.name;
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "btn btn-ghost btn-xs";
+        closeBtn.textContent = "✕";
+        closeBtn.addEventListener("click", () => {
+          delete openActionHelp[node.node_id];
+          renderNodes(state.nodes);
+        });
+        head.appendChild(title);
+        head.appendChild(closeBtn);
+        box.appendChild(head);
+
+        const desc = document.createElement("div");
+        desc.textContent = act.description || "No description provided.";
+        box.appendChild(desc);
+
+        const params = act.param_names || [];
+        const pLine = document.createElement("div");
+        pLine.className = "item-meta";
+        pLine.textContent = params.length
+          ? `Required params: ${params.join(", ")}`
+          : "Parameters: none (1-click execution)";
+        box.appendChild(pLine);
+
+        const sampleParams = {};
+        params.forEach((p) => { sampleParams[p] = `<${p}>`; });
+        const payload = params.length ? { action: act.name, params: sampleParams } : { action: act.name };
+        const apiPre = document.createElement("div");
+        apiPre.className = "action-help-api";
+        apiPre.textContent = `POST /api/v1/nodes/${node.node_id}/actions  ${JSON.stringify(payload)}`;
+        box.appendChild(apiPre);
+        helpHost.appendChild(box);
+      };
+
+      const activeHelpName = openActionHelp[node.node_id] || "";
+      let activeHelpAct = null;
+
       node.actions.forEach((act) => {
-        const btn = document.createElement("button");
-        btn.className = "btn btn-secondary";
-        btn.textContent = "Run: " + act.name;
-        if (act.description) btn.title = act.description;
-        btn.addEventListener("click", () => {
-          if (act.param_names && act.param_names.length) {
+        const chip = document.createElement("div");
+        chip.className = "action-chip";
+        const params = act.param_names || [];
+        const tip = [
+          act.description || act.name,
+          params.length ? `Params: ${params.join(", ")}` : "No params",
+        ].join(" · ");
+        chip.setAttribute("data-tooltip", tip);
+
+        const runBtn = document.createElement("button");
+        runBtn.type = "button";
+        runBtn.className = "action-chip-run";
+        runBtn.textContent = act.name;
+        runBtn.addEventListener("click", () => {
+          if (params.length) {
             openActionModal(node.node_id, act);
           } else {
             executeAction(node.node_id, act.name, {}, 0);
           }
         });
-        chips.appendChild(btn);
+
+        const helpBtn = document.createElement("button");
+        helpBtn.type = "button";
+        helpBtn.className = "action-chip-help" + (activeHelpName === act.name ? " active" : "");
+        helpBtn.textContent = "?";
+        helpBtn.title = "Show action description & API usage";
+        helpBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (openActionHelp[node.node_id] === act.name) {
+            delete openActionHelp[node.node_id];
+          } else {
+            openActionHelp[node.node_id] = act.name;
+          }
+          renderNodes(state.nodes);
+        });
+
+        if (activeHelpName === act.name) {
+          activeHelpAct = act;
+        }
+        chip.appendChild(runBtn);
+        chip.appendChild(helpBtn);
+        chips.appendChild(chip);
       });
+
       aSec.appendChild(chips);
+      renderHelpBox(activeHelpAct);
+      aSec.appendChild(helpHost);
       card.appendChild(aSec);
     }
 

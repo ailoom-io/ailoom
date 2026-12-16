@@ -252,6 +252,89 @@ input, select, textarea {
 
 .badge-row, .action-chips, .action-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 
+.action-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-elev);
+}
+.action-chip-run {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 7px 0 0 7px;
+}
+.action-chip-run:hover { background: rgba(59, 130, 246, 0.14); color: #93c5fd; }
+.action-chip-help {
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  padding: 0 7px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  border-radius: 0 7px 7px 0;
+}
+.action-chip-help:hover, .action-chip-help.active {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+}
+.action-chip[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  min-width: 180px;
+  max-width: 320px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: #0b1220;
+  border: 1px solid #334155;
+  color: #e2e8f0;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: normal;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+.action-help-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: rgba(15, 23, 42, 0.85);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.action-help-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.action-help-api {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: #090e1a;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #93c5fd;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 /* 列表内的权重输入：只占一个小格子，不打断操作按钮排布 */
 .action-row input.weight-input {
   width: 64px;
