@@ -149,8 +149,11 @@
         <section id="view-nodes" class="view-pane hidden">
           <div class="panel">
             <div class="panel-header">
-              <h3>Connected Compute Nodes</h3>
-              <span class="hint">Outbound mTLS gRPC · Local action whitelists are read-only</span>
+              <div>
+                <h3>Connected Compute Nodes</h3>
+                <span class="hint">Outbound mTLS gRPC · Local action whitelists are read-only</span>
+              </div>
+              <button id="open-enroll-modal-btn" class="btn btn-primary">+ Add Node</button>
             </div>
             <div id="nodes-container" class="nodes-list"></div>
             <div id="nodes-pager" class="pager"></div>
@@ -243,6 +246,27 @@
             </div>
             <div id="keys-list" class="item-list"></div>
             <div id="keys-pager" class="pager"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>Usage Analytics</h3>
+                <span class="hint">Inference requests &amp; token consumption across API keys and unified services</span>
+              </div>
+              <div class="action-row">
+                <select id="usage-days-select">
+                  <option value="7">Last 7 Days</option>
+                  <option value="14">Last 14 Days</option>
+                  <option value="30">Last 30 Days</option>
+                </select>
+                <button id="refresh-usage-btn" class="btn btn-secondary btn-xs">Refresh</button>
+              </div>
+            </div>
+            <div id="usage-summary-row" class="usage-summary-row"></div>
+            <div id="usage-daily-chart" class="usage-chart"></div>
+            <div class="sub-section-title" style="margin-top:14px;">Top Services / Models</div>
+            <div id="usage-services-list" class="item-list"></div>
           </div>
 
           <div class="panel">
@@ -543,6 +567,16 @@
           <label for="key-qps">QPS Limit (requests / second)</label>
           <input id="key-qps" type="number" min="1" value="60" placeholder="60" />
         </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="key-daily-limit">Daily Token Limit (0 = unlimited)</label>
+            <input id="key-daily-limit" type="number" min="0" value="0" placeholder="e.g. 100000" />
+          </div>
+          <div class="form-row">
+            <label for="key-monthly-limit">Monthly Token Limit (0 = unlimited)</label>
+            <input id="key-monthly-limit" type="number" min="0" value="0" placeholder="e.g. 2000000" />
+          </div>
+        </div>
         <div class="form-row">
           <label>Allowed Services (leave all unchecked to allow all services &amp; models)</label>
           <div id="key-services-list" class="check-grid"></div>
@@ -675,6 +709,84 @@
           <button id="run-act-submit-btn" type="submit" class="btn btn-primary">Run Action</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Edit API Key Quota Modal -->
+  <div id="key-quota-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h3 id="quota-modal-title">Edit API Key Quota</h3>
+        <button id="close-quota-modal-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="key-quota-form" class="login-form">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="quota-daily-limit">Daily Token Limit (0 = unlimited)</label>
+            <input id="quota-daily-limit" type="number" min="0" value="0" />
+          </div>
+          <div class="form-row">
+            <label for="quota-monthly-limit">Monthly Token Limit (0 = unlimited)</label>
+            <input id="quota-monthly-limit" type="number" min="0" value="0" />
+          </div>
+        </div>
+        <div id="quota-modal-err" class="err-text"></div>
+        <div class="dialog-actions">
+          <button id="cancel-quota-modal-btn" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="save-quota-btn" type="submit" class="btn btn-primary">Save Quota</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add Node (Enrollment Token) Modal -->
+  <div id="enroll-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card dialog-card-wide">
+      <div class="dialog-header">
+        <h3>Add Compute Node (One-Command Join)</h3>
+        <button id="close-enroll-modal-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="enroll-form" class="login-form">
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label for="enroll-name">Label / Note</label>
+            <input id="enroll-name" placeholder="e.g. lab-gpu-02" />
+          </div>
+          <div class="form-row">
+            <label for="enroll-role">Node Role</label>
+            <select id="enroll-role">
+              <option value="edge">edge</option>
+              <option value="cloud">cloud</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="enroll-ttl">Expires In (minutes)</label>
+            <input id="enroll-ttl" type="number" min="5" max="43200" value="30" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="enroll-max-uses">Max Uses (1 = single-use, 0 = unlimited)</label>
+            <input id="enroll-max-uses" type="number" min="0" max="1000" value="1" />
+          </div>
+          <div class="form-row" style="justify-content:flex-end;">
+            <label>&nbsp;</label>
+            <button id="create-enroll-btn" type="submit" class="btn btn-primary">Generate Join Command</button>
+          </div>
+        </div>
+        <div id="enroll-modal-err" class="err-text"></div>
+      </form>
+
+      <div id="enroll-result-box" class="new-key-box hidden" style="margin-top:12px;">
+        <div class="hint">Run this command on the target machine (token is shown only once; remove <code>--run</code> if using systemd):</div>
+        <div class="action-row" style="margin-top:6px;">
+          <code id="enroll-cmd-value" style="word-break:break-all;flex:1;"></code>
+          <button id="copy-enroll-cmd" type="button" class="btn btn-secondary">Copy</button>
+        </div>
+      </div>
+
+      <div class="sub-section-title" style="margin-top:14px;">Active Enrollment Tokens</div>
+      <div id="enroll-tokens-list" class="item-list" style="max-height:200px;overflow-y:auto;"></div>
     </div>
   </div>
 

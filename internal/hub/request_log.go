@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,10 +63,50 @@ type RequestLogFilter struct {
 	Offset int
 }
 
+// UsageDailyPoint 表示按天汇总的请求与 Token 消耗。
+type UsageDailyPoint struct {
+	Date        string `json:"date"` // YYYY-MM-DD (UTC)
+	Requests    int64  `json:"requests"`
+	Errors      int64  `json:"errors"`
+	TotalTokens int64  `json:"total_tokens"`
+}
+
+// UsageKeyStat 表示按 API Key 汇总的周期用量与当日/当月消耗。
+type UsageKeyStat struct {
+	KeyID         string `json:"key_id"`
+	KeyName       string `json:"key_name"`
+	Requests      int64  `json:"requests"`
+	Errors        int64  `json:"errors"`
+	TotalTokens   int64  `json:"total_tokens"`
+	DailyTokens   int64  `json:"daily_tokens"`
+	MonthlyTokens int64  `json:"monthly_tokens"`
+}
+
+// UsageServiceStat 表示按服务/模型汇总的周期用量。
+type UsageServiceStat struct {
+	Service     string `json:"service"`
+	Requests    int64  `json:"requests"`
+	Errors      int64  `json:"errors"`
+	TotalTokens int64  `json:"total_tokens"`
+}
+
+// UsageReport 汇总近 N 天的每日趋势、按 Key 与按服务维度消耗。
+type UsageReport struct {
+	Days         int                `json:"days"`
+	TotalReqs    int64              `json:"total_requests"`
+	TotalErrors  int64              `json:"total_errors"`
+	TotalTokens  int64              `json:"total_tokens"`
+	Daily        []UsageDailyPoint  `json:"daily"`
+	ByKey        []UsageKeyStat     `json:"by_key"`
+	ByService    []UsageServiceStat `json:"by_service"`
+}
+
 // RequestLogger 抽象网关请求访问日志的写入与多维查询接口（支持 SQLite 与 JSONL 两种实现）。
 type RequestLogger interface {
 	Record(e RequestLogEntry)
 	Query(f RequestLogFilter) (items []RequestLogEntry, total int)
+	KeyTokenUsageSince(keyID, sinceRFC3339 string) int64
+	UsageSummary(days int) UsageReport
 }
 
 var _ RequestLogger = (*RequestLogStore)(nil)
@@ -259,6 +300,171 @@ func trimSummary(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+func (r *RequestLogStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
+	if keyID == "" {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var sum int64
+	for _, e := range r.entries {
+		if e.CallerID == keyID && e.Timestamp >= sinceRFC3339 {
+			sum += e.TotalTokens
+		}
+	}
+	return sum
+}
+
+func (r *RequestLogStore) UsageSummary(days int) UsageReport {
+	days = normalizeUsageDays(days)
+	now := time.Now().UTC()
+	sinceDate := now.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	sinceTS := sinceDate + "T00:00:00Z"
+	todayPrefix := now.Format("2006-01-02")
+	monthPrefix := now.Format("2006-01")
+
+	dailyMap := make(map[string]*UsageDailyPoint, days)
+	for i := days - 1; i >= 0; i-- {
+		d := now.AddDate(0, 0, -i).Format("2006-01-02")
+		dailyMap[d] = &UsageDailyPoint{Date: d}
+	}
+	keyMap := make(map[string]*UsageKeyStat)
+	svcMap := make(map[string]*UsageServiceStat)
+
+	var totalReqs, totalErrs, totalToks int64
+	r.mu.RLock()
+	for _, e := range r.entries {
+		if !isInferencePath(e.Path) {
+			continue
+		}
+		if e.CallerID != "" {
+			ks, ok := keyMap[e.CallerID]
+			if !ok {
+				ks = &UsageKeyStat{KeyID: e.CallerID, KeyName: e.CallerName}
+				keyMap[e.CallerID] = ks
+			}
+			if strings.HasPrefix(e.Timestamp, todayPrefix) {
+				ks.DailyTokens += e.TotalTokens
+			}
+			if strings.HasPrefix(e.Timestamp, monthPrefix) {
+				ks.MonthlyTokens += e.TotalTokens
+			}
+		}
+		if e.Timestamp < sinceTS {
+			continue
+		}
+		totalReqs++
+		if e.Status >= 400 {
+			totalErrs++
+		}
+		totalToks += e.TotalTokens
+
+		if len(e.Timestamp) >= 10 {
+			if dp, ok := dailyMap[e.Timestamp[:10]]; ok {
+				dp.Requests++
+				if e.Status >= 400 {
+					dp.Errors++
+				}
+				dp.TotalTokens += e.TotalTokens
+			}
+		}
+		if e.CallerID != "" {
+			ks := keyMap[e.CallerID]
+			ks.Requests++
+			if e.Status >= 400 {
+				ks.Errors++
+			}
+			ks.TotalTokens += e.TotalTokens
+		}
+		svcName := e.Service
+		if svcName == "" {
+			svcName = e.Model
+		}
+		if svcName == "" {
+			svcName = "(unknown)"
+		}
+		ss, ok := svcMap[svcName]
+		if !ok {
+			ss = &UsageServiceStat{Service: svcName}
+			svcMap[svcName] = ss
+		}
+		ss.Requests++
+		if e.Status >= 400 {
+			ss.Errors++
+		}
+		ss.TotalTokens += e.TotalTokens
+	}
+	r.mu.RUnlock()
+
+	return buildUsageReport(days, totalReqs, totalErrs, totalToks, dailyMap, keyMap, svcMap)
+}
+
+func normalizeUsageDays(days int) int {
+	if days <= 0 {
+		return 7
+	}
+	if days > 90 {
+		return 90
+	}
+	return days
+}
+
+func buildUsageReport(
+	days int,
+	totalReqs, totalErrs, totalToks int64,
+	dailyMap map[string]*UsageDailyPoint,
+	keyMap map[string]*UsageKeyStat,
+	svcMap map[string]*UsageServiceStat,
+) UsageReport {
+	daily := make([]UsageDailyPoint, 0, len(dailyMap))
+	for _, p := range dailyMap {
+		daily = append(daily, *p)
+	}
+	sort.Slice(daily, func(i, j int) bool { return daily[i].Date < daily[j].Date })
+
+	byKey := make([]UsageKeyStat, 0, len(keyMap))
+	for _, k := range keyMap {
+		byKey = append(byKey, *k)
+	}
+	sort.Slice(byKey, func(i, j int) bool {
+		if byKey[i].TotalTokens != byKey[j].TotalTokens {
+			return byKey[i].TotalTokens > byKey[j].TotalTokens
+		}
+		return byKey[i].Requests > byKey[j].Requests
+	})
+
+	bySvc := make([]UsageServiceStat, 0, len(svcMap))
+	for _, s := range svcMap {
+		bySvc = append(bySvc, *s)
+	}
+	sort.Slice(bySvc, func(i, j int) bool {
+		if bySvc[i].TotalTokens != bySvc[j].TotalTokens {
+			return bySvc[i].TotalTokens > bySvc[j].TotalTokens
+		}
+		return bySvc[i].Requests > bySvc[j].Requests
+	})
+
+	return UsageReport{
+		Days:        days,
+		TotalReqs:   totalReqs,
+		TotalErrors: totalErrs,
+		TotalTokens: totalToks,
+		Daily:       daily,
+		ByKey:       byKey,
+		ByService:   bySvc,
+	}
+}
+
+func (s *Server) handleUsageAnalytics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+		return
+	}
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	report := s.reqLogs.UsageSummary(days)
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleRequestLogs(w http.ResponseWriter, r *http.Request) {

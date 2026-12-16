@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-const Version = "0.2.3"
+const Version = "0.2.4"
 
 type ctxKeyType int
 
@@ -277,8 +277,9 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	mux.HandleFunc("/v1/embeddings", s.handleChatCompletions)
 	mux.HandleFunc("/v1/rerank", s.handleChatCompletions)
 	if splitAdmin {
-		// 允许节点通过数据面端口凭短期 HMAC 签名下载已上传模型权重，无需暴露整个管理面。
+		// 允许节点通过数据面端口凭短期 HMAC 签名下载已上传模型权重，以及凭一次性接入令牌注册节点，无需暴露整个管理面。
 		mux.HandleFunc("/api/v1/models/download", s.handleDownloadModel)
+		mux.HandleFunc("/api/v1/nodes/enroll", s.handleNodeEnroll)
 	}
 
 	// 控制面路由（Web 管理台、Prometheus /metrics 与 /api/v1/*）：
@@ -330,7 +331,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if path == "/api/v1/auth/login" || path == "/api/v1/auth/status" {
+		if path == "/api/v1/auth/login" || path == "/api/v1/auth/status" || path == "/api/v1/nodes/enroll" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -469,6 +470,29 @@ func (s *Server) serveDataPathWithLog(w http.ResponseWriter, r *http.Request, ne
 					"error": fmt.Sprintf("rate limit exceeded: %d QPS", dynKey.QPSLimit),
 				})
 				return
+			}
+			if isInferencePath(path) && s.reqLogs != nil {
+				nowUTC := time.Now().UTC()
+				if dynKey.DailyTokenLimit > 0 {
+					dayStart := nowUTC.Format("2006-01-02") + "T00:00:00Z"
+					used := s.reqLogs.KeyTokenUsageSince(dynKey.ID, dayStart)
+					if used >= dynKey.DailyTokenLimit {
+						writeJSON(sr, http.StatusTooManyRequests, map[string]string{
+							"error": fmt.Sprintf("daily token quota exceeded (%d/%d tokens)", used, dynKey.DailyTokenLimit),
+						})
+						return
+					}
+				}
+				if dynKey.MonthlyTokenLimit > 0 {
+					monthStart := nowUTC.Format("2006-01") + "-01T00:00:00Z"
+					used := s.reqLogs.KeyTokenUsageSince(dynKey.ID, monthStart)
+					if used >= dynKey.MonthlyTokenLimit {
+						writeJSON(sr, http.StatusTooManyRequests, map[string]string{
+							"error": fmt.Sprintf("monthly token quota exceeded (%d/%d tokens)", used, dynKey.MonthlyTokenLimit),
+						})
+						return
+					}
+				}
 			}
 			r = r.WithContext(context.WithValue(r.Context(), ctxKeyAPIKey, *dynKey))
 		}

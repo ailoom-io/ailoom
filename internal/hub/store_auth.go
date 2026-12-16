@@ -39,16 +39,36 @@ type APIKeyRecord struct {
 	KeyHash          string   `json:"key_hash,omitempty"` // sha256(secret) 的 hex，列表接口不返回
 	KeyPrefix        string   `json:"key_prefix"`         // 例如 sk-ailoom-abcd，供 UI 识别
 	KeyLast4         string   `json:"key_last4"`
-	QPSLimit         int      `json:"qps_limit"`
-	AllowedServices  []string `json:"allowed_services,omitempty"` // 空 = 允许访问全部服务/模型
-	RequestCount     int64    `json:"request_count,omitempty"`
-	ErrorCount       int64    `json:"error_count,omitempty"`
-	PromptTokens     int64    `json:"prompt_tokens,omitempty"`
-	CompletionTokens int64    `json:"completion_tokens,omitempty"`
-	TotalTokens      int64    `json:"total_tokens,omitempty"`
-	LastUsedAt       string   `json:"last_used_at,omitempty"`
-	Active           bool     `json:"active"`
-	CreatedAt        string   `json:"created_at"`
+	QPSLimit          int      `json:"qps_limit"`
+	DailyTokenLimit   int64    `json:"daily_token_limit,omitempty"`   // 0 = 不限
+	MonthlyTokenLimit int64    `json:"monthly_token_limit,omitempty"` // 0 = 不限
+	AllowedServices   []string `json:"allowed_services,omitempty"`    // 空 = 允许访问全部服务/模型
+	RequestCount      int64    `json:"request_count,omitempty"`
+	ErrorCount        int64    `json:"error_count,omitempty"`
+	PromptTokens      int64    `json:"prompt_tokens,omitempty"`
+	CompletionTokens  int64    `json:"completion_tokens,omitempty"`
+	TotalTokens       int64    `json:"total_tokens,omitempty"`
+	DailyTokens       int64    `json:"daily_tokens,omitempty"`   // 仅 GET /api/v1/keys 动态填充，不落盘
+	MonthlyTokens     int64    `json:"monthly_tokens,omitempty"` // 仅 GET /api/v1/keys 动态填充，不落盘
+	LastUsedAt        string   `json:"last_used_at,omitempty"`
+	Active            bool     `json:"active"`
+	CreatedAt         string   `json:"created_at"`
+}
+
+// EnrollmentToken 表示节点一键接入（ailoom-agent join）的短期注册令牌。
+// 明文令牌仅在创建时展示一次，持久化仅保存 SHA-256 哈希。
+type EnrollmentToken struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	TokenHash   string `json:"token_hash,omitempty"`
+	TokenPrefix string `json:"token_prefix"`
+	Role        string `json:"role"`      // edge | cloud
+	MaxUses     int    `json:"max_uses"`  // 1 = 一次性，0 = 有效期内不限次数
+	UsedCount   int    `json:"used_count"`
+	ExpiresAt   string `json:"expires_at"`
+	CreatedAt   string `json:"created_at"`
+	LastUsedAt  string `json:"last_used_at,omitempty"`
+	Revoked     bool   `json:"revoked,omitempty"`
 }
 
 func cloneAPIKey(rec APIKeyRecord) APIKeyRecord {
@@ -166,6 +186,26 @@ func (s *StateStore) RecordAPIKeyUsage(id string, failed bool, promptTokens, com
 	}
 }
 
+func (s *StateStore) UpdateAPIKeyLimits(id string, dailyTokenLimit, monthlyTokenLimit int64) bool {
+	if dailyTokenLimit < 0 {
+		dailyTokenLimit = 0
+	}
+	if monthlyTokenLimit < 0 {
+		monthlyTokenLimit = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.APIKeys {
+		if s.state.APIKeys[i].ID == id {
+			s.state.APIKeys[i].DailyTokenLimit = dailyTokenLimit
+			s.state.APIKeys[i].MonthlyTokenLimit = monthlyTokenLimit
+			s.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
 func (s *StateStore) RevokeAPIKey(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -177,6 +217,96 @@ func (s *StateStore) RevokeAPIKey(id string) bool {
 		}
 	}
 	return false
+}
+
+func (s *StateStore) ListEnrollmentTokens() []EnrollmentToken {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]EnrollmentToken, len(s.state.EnrollmentTokens))
+	copy(out, s.state.EnrollmentTokens)
+	return out
+}
+
+func (s *StateStore) CreateEnrollmentToken(name, role string, maxUses int, ttl time.Duration) (EnrollmentToken, string) {
+	if strings.TrimSpace(name) == "" {
+		name = "node-join"
+	}
+	role = normalizeNodeRole(role)
+	if maxUses < 0 {
+		maxUses = 1
+	}
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	secret := "enr-" + longRandToken()
+	now := time.Now().UTC()
+	rec := EnrollmentToken{
+		ID:          "enr-" + shortRandID(),
+		Name:        strings.TrimSpace(name),
+		TokenHash:   HashAPIKey(secret),
+		TokenPrefix: secret[:10],
+		Role:        role,
+		MaxUses:     maxUses,
+		UsedCount:   0,
+		ExpiresAt:   now.Add(ttl).Format(time.RFC3339),
+		CreatedAt:   now.Format(time.RFC3339),
+	}
+	s.mu.Lock()
+	s.state.EnrollmentTokens = append(s.state.EnrollmentTokens, rec)
+	s.saveLocked()
+	s.mu.Unlock()
+	return rec, secret
+}
+
+func (s *StateStore) ConsumeEnrollmentToken(tokenHash string) (EnrollmentToken, error) {
+	if tokenHash == "" {
+		return EnrollmentToken{}, fmt.Errorf("enrollment token required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	for i := range s.state.EnrollmentTokens {
+		tok := &s.state.EnrollmentTokens[i]
+		if subtle.ConstantTimeCompare([]byte(tok.TokenHash), []byte(tokenHash)) != 1 {
+			continue
+		}
+		if tok.Revoked {
+			return EnrollmentToken{}, fmt.Errorf("enrollment token has been revoked")
+		}
+		if exp, err := time.Parse(time.RFC3339, tok.ExpiresAt); err == nil && now.After(exp) {
+			return EnrollmentToken{}, fmt.Errorf("enrollment token has expired")
+		}
+		if tok.MaxUses > 0 && tok.UsedCount >= tok.MaxUses {
+			return EnrollmentToken{}, fmt.Errorf("enrollment token usage limit reached")
+		}
+		tok.UsedCount++
+		tok.LastUsedAt = now.Format(time.RFC3339)
+		s.saveLocked()
+		return *tok, nil
+	}
+	return EnrollmentToken{}, fmt.Errorf("invalid enrollment token")
+}
+
+func (s *StateStore) RevokeEnrollmentToken(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.EnrollmentTokens {
+		if s.state.EnrollmentTokens[i].ID == id {
+			s.state.EnrollmentTokens = append(s.state.EnrollmentTokens[:i], s.state.EnrollmentTokens[i+1:]...)
+			s.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeNodeRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "cloud":
+		return "cloud"
+	default:
+		return "edge"
+	}
 }
 
 // isDefaultWeakPassword 判断密码是否为需要强制修改的默认/占位弱密码。

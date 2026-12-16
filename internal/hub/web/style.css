@@ -813,3 +813,103 @@ input, select, textarea {
   font-family: var(--mono);
   white-space: nowrap;
 }
+
+/* Usage Analytics & API Key Quotas */
+.usage-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.usage-stat-chip {
+  background: var(--panel-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.usage-stat-chip strong {
+  color: var(--text);
+  font-size: 14px;
+  margin-left: 6px;
+}
+
+.usage-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 128px;
+  padding: 10px 8px 4px;
+  background: var(--panel-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+
+.usage-bar-col {
+  flex: 1;
+  min-width: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  justify-content: flex-end;
+}
+
+.usage-bar-val {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.usage-bar-track {
+  width: 100%;
+  max-width: 28px;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+}
+
+.usage-bar-fill {
+  width: 100%;
+  min-height: 2px;
+  border-radius: 4px 4px 0 0;
+  background: linear-gradient(180deg, #60a5fa, #2563eb);
+}
+
+.usage-bar-date {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.quota-bars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.quota-bar-item {
+  min-width: 180px;
+  max-width: 260px;
+  flex: 1;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.quota-bar-item .progress-track {
+  margin-top: 3px;
+}
+
+.progress-fill.warn {
+  background: #f59e0b;
+}
+
+.progress-fill.danger {
+  background: #ef4444;
+}

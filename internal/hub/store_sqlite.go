@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
 	key_prefix TEXT NOT NULL,
 	key_last4 TEXT NOT NULL,
 	qps_limit INTEGER NOT NULL DEFAULT 60,
+	daily_token_limit INTEGER NOT NULL DEFAULT 0,
+	monthly_token_limit INTEGER NOT NULL DEFAULT 0,
 	allowed_services_json TEXT NOT NULL DEFAULT '[]',
 	request_count INTEGER NOT NULL DEFAULT 0,
 	error_count INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +134,20 @@ CREATE TABLE IF NOT EXISTS settings (
 	value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	token_prefix TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'edge',
+	max_uses INTEGER NOT NULL DEFAULT 1,
+	used_count INTEGER NOT NULL DEFAULT 0,
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	last_used_at TEXT NOT NULL DEFAULT '',
+	revoked INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS request_logs (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL,
@@ -158,6 +174,7 @@ CREATE INDEX IF NOT EXISTS idx_reqlogs_status ON request_logs(status);
 CREATE INDEX IF NOT EXISTS idx_reqlogs_model ON request_logs(model);
 CREATE INDEX IF NOT EXISTS idx_reqlogs_caller ON request_logs(caller_name);
 CREATE INDEX IF NOT EXISTS idx_reqlogs_path ON request_logs(path);
+CREATE INDEX IF NOT EXISTS idx_reqlogs_caller_ts ON request_logs(caller_id, timestamp);
 `
 
 func NewSQLiteStore(dbPath, legacyStatePath, legacyAccessLogPath string, initialUpstreams []config.UpstreamConfig) (*SQLiteStore, error) {
@@ -185,6 +202,9 @@ func NewSQLiteStore(dbPath, legacyStatePath, legacyAccessLogPath string, initial
 	}
 
 	st := &SQLiteStore{db: db}
+	// 无损增量列迁移：兼容已存在的旧版 data/ailoom.db。
+	st.ensureColumn("api_keys", "daily_token_limit", "INTEGER NOT NULL DEFAULT 0")
+	st.ensureColumn("api_keys", "monthly_token_limit", "INTEGER NOT NULL DEFAULT 0")
 
 	// 首次初始化为空库时，自动无损导入旧版 hub-state.json 与 access.jsonl
 	if st.isCoreEmpty() && strings.TrimSpace(legacyStatePath) != "" {
@@ -221,6 +241,25 @@ func (s *SQLiteStore) Close() error {
 	return nil
 }
 
+func (s *SQLiteStore) ensureColumn(table, column, definition string) {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == column {
+			return
+		}
+	}
+	_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
+}
+
 func (s *SQLiteStore) countTable(table string) int {
 	var n int
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n)
@@ -249,8 +288,8 @@ func (s *SQLiteStore) importFromLegacyState(legacy *StateStore) {
 			scopeJSON = []byte("[]")
 		}
 		_, _ = s.db.Exec(
-			`INSERT OR IGNORE INTO api_keys (id, name, key_hash, key_prefix, key_last4, qps_limit, allowed_services_json, request_count, error_count, prompt_tokens, completion_tokens, total_tokens, last_used_at, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			k.ID, k.Name, k.KeyHash, k.KeyPrefix, k.KeyLast4, k.QPSLimit, string(scopeJSON),
+			`INSERT OR IGNORE INTO api_keys (id, name, key_hash, key_prefix, key_last4, qps_limit, daily_token_limit, monthly_token_limit, allowed_services_json, request_count, error_count, prompt_tokens, completion_tokens, total_tokens, last_used_at, active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			k.ID, k.Name, k.KeyHash, k.KeyPrefix, k.KeyLast4, k.QPSLimit, k.DailyTokenLimit, k.MonthlyTokenLimit, string(scopeJSON),
 			k.RequestCount, k.ErrorCount, k.PromptTokens, k.CompletionTokens, k.TotalTokens, k.LastUsedAt, boolToInt(k.Active), k.CreatedAt,
 		)
 	}
@@ -371,7 +410,8 @@ func scanAPIKeyRow(scan func(dest ...any) error) (APIKeyRecord, error) {
 	var activeInt int
 	err := scan(
 		&rec.ID, &rec.Name, &rec.KeyHash, &rec.KeyPrefix, &rec.KeyLast4,
-		&rec.QPSLimit, &scopeJSON, &rec.RequestCount, &rec.ErrorCount,
+		&rec.QPSLimit, &rec.DailyTokenLimit, &rec.MonthlyTokenLimit,
+		&scopeJSON, &rec.RequestCount, &rec.ErrorCount,
 		&rec.PromptTokens, &rec.CompletionTokens, &rec.TotalTokens,
 		&rec.LastUsedAt, &activeInt, &rec.CreatedAt,
 	)
@@ -386,7 +426,7 @@ func scanAPIKeyRow(scan func(dest ...any) error) (APIKeyRecord, error) {
 }
 
 func (s *SQLiteStore) ListAPIKeys() []APIKeyRecord {
-	rows, err := s.db.Query(`SELECT id, name, key_hash, key_prefix, key_last4, qps_limit, allowed_services_json, request_count, error_count, prompt_tokens, completion_tokens, total_tokens, last_used_at, active, created_at FROM api_keys ORDER BY created_at ASC`)
+	rows, err := s.db.Query(`SELECT id, name, key_hash, key_prefix, key_last4, qps_limit, daily_token_limit, monthly_token_limit, allowed_services_json, request_count, error_count, prompt_tokens, completion_tokens, total_tokens, last_used_at, active, created_at FROM api_keys ORDER BY created_at ASC`)
 	if err != nil {
 		return nil
 	}
@@ -404,7 +444,7 @@ func (s *SQLiteStore) FindAPIKeyByHash(hash string) (APIKeyRecord, bool) {
 	if hash == "" {
 		return APIKeyRecord{}, false
 	}
-	row := s.db.QueryRow(`SELECT id, name, key_hash, key_prefix, key_last4, qps_limit, allowed_services_json, request_count, error_count, prompt_tokens, completion_tokens, total_tokens, last_used_at, active, created_at FROM api_keys WHERE key_hash = ? AND active = 1`, hash)
+	row := s.db.QueryRow(`SELECT id, name, key_hash, key_prefix, key_last4, qps_limit, daily_token_limit, monthly_token_limit, allowed_services_json, request_count, error_count, prompt_tokens, completion_tokens, total_tokens, last_used_at, active, created_at FROM api_keys WHERE key_hash = ? AND active = 1`, hash)
 	rec, err := scanAPIKeyRow(row.Scan)
 	if err != nil {
 		return APIKeyRecord{}, false
@@ -480,9 +520,125 @@ func (s *SQLiteStore) RecordAPIKeyUsage(id string, failed bool, promptTokens, co
 	s.mu.Unlock()
 }
 
+func (s *SQLiteStore) UpdateAPIKeyLimits(id string, dailyTokenLimit, monthlyTokenLimit int64) bool {
+	if dailyTokenLimit < 0 {
+		dailyTokenLimit = 0
+	}
+	if monthlyTokenLimit < 0 {
+		monthlyTokenLimit = 0
+	}
+	s.mu.Lock()
+	res, err := s.db.Exec(`UPDATE api_keys SET daily_token_limit = ?, monthly_token_limit = ? WHERE id = ?`, dailyTokenLimit, monthlyTokenLimit, id)
+	s.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
 func (s *SQLiteStore) RevokeAPIKey(id string) bool {
 	s.mu.Lock()
 	res, err := s.db.Exec(`DELETE FROM api_keys WHERE id = ?`, id)
+	s.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// --- Node Enrollment Tokens ---
+
+func (s *SQLiteStore) ListEnrollmentTokens() []EnrollmentToken {
+	rows, err := s.db.Query(`SELECT id, name, token_hash, token_prefix, role, max_uses, used_count, expires_at, created_at, last_used_at, revoked FROM enrollment_tokens ORDER BY created_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make([]EnrollmentToken, 0)
+	for rows.Next() {
+		var tok EnrollmentToken
+		var rev int
+		if err := rows.Scan(&tok.ID, &tok.Name, &tok.TokenHash, &tok.TokenPrefix, &tok.Role, &tok.MaxUses, &tok.UsedCount, &tok.ExpiresAt, &tok.CreatedAt, &tok.LastUsedAt, &rev); err == nil {
+			tok.Revoked = rev != 0
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func (s *SQLiteStore) CreateEnrollmentToken(name, role string, maxUses int, ttl time.Duration) (EnrollmentToken, string) {
+	if strings.TrimSpace(name) == "" {
+		name = "node-join"
+	}
+	role = normalizeNodeRole(role)
+	if maxUses < 0 {
+		maxUses = 1
+	}
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	secret := "enr-" + longRandToken()
+	now := time.Now().UTC()
+	rec := EnrollmentToken{
+		ID:          "enr-" + shortRandID(),
+		Name:        strings.TrimSpace(name),
+		TokenHash:   HashAPIKey(secret),
+		TokenPrefix: secret[:10],
+		Role:        role,
+		MaxUses:     maxUses,
+		UsedCount:   0,
+		ExpiresAt:   now.Add(ttl).Format(time.RFC3339),
+		CreatedAt:   now.Format(time.RFC3339),
+	}
+	s.mu.Lock()
+	_, _ = s.db.Exec(
+		`INSERT INTO enrollment_tokens (id, name, token_hash, token_prefix, role, max_uses, used_count, expires_at, created_at, last_used_at, revoked) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, '', 0)`,
+		rec.ID, rec.Name, rec.TokenHash, rec.TokenPrefix, rec.Role, rec.MaxUses, rec.ExpiresAt, rec.CreatedAt,
+	)
+	s.mu.Unlock()
+	return rec, secret
+}
+
+func (s *SQLiteStore) ConsumeEnrollmentToken(tokenHash string) (EnrollmentToken, error) {
+	if tokenHash == "" {
+		return EnrollmentToken{}, fmt.Errorf("enrollment token required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var tok EnrollmentToken
+	var rev int
+	err := s.db.QueryRow(
+		`SELECT id, name, token_hash, token_prefix, role, max_uses, used_count, expires_at, created_at, last_used_at, revoked FROM enrollment_tokens WHERE token_hash = ?`,
+		tokenHash,
+	).Scan(&tok.ID, &tok.Name, &tok.TokenHash, &tok.TokenPrefix, &tok.Role, &tok.MaxUses, &tok.UsedCount, &tok.ExpiresAt, &tok.CreatedAt, &tok.LastUsedAt, &rev)
+	if err != nil {
+		return EnrollmentToken{}, fmt.Errorf("invalid enrollment token")
+	}
+	tok.Revoked = rev != 0
+	if subtle.ConstantTimeCompare([]byte(tok.TokenHash), []byte(tokenHash)) != 1 {
+		return EnrollmentToken{}, fmt.Errorf("invalid enrollment token")
+	}
+	if tok.Revoked {
+		return EnrollmentToken{}, fmt.Errorf("enrollment token has been revoked")
+	}
+	now := time.Now().UTC()
+	if exp, err := time.Parse(time.RFC3339, tok.ExpiresAt); err == nil && now.After(exp) {
+		return EnrollmentToken{}, fmt.Errorf("enrollment token has expired")
+	}
+	if tok.MaxUses > 0 && tok.UsedCount >= tok.MaxUses {
+		return EnrollmentToken{}, fmt.Errorf("enrollment token usage limit reached")
+	}
+	tok.UsedCount++
+	tok.LastUsedAt = now.Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE enrollment_tokens SET used_count = ?, last_used_at = ? WHERE id = ?`, tok.UsedCount, tok.LastUsedAt, tok.ID)
+	return tok, nil
+}
+
+func (s *SQLiteStore) RevokeEnrollmentToken(id string) bool {
+	s.mu.Lock()
+	res, err := s.db.Exec(`DELETE FROM enrollment_tokens WHERE id = ?`, id)
 	s.mu.Unlock()
 	if err != nil {
 		return false
@@ -649,4 +805,108 @@ func (s *SQLiteStore) Query(f RequestLogFilter) ([]RequestLogEntry, int) {
 		}
 	}
 	return out, total
+}
+
+func (s *SQLiteStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
+	if keyID == "" {
+		return 0
+	}
+	var sum sql.NullInt64
+	_ = s.db.QueryRow(
+		`SELECT COALESCE(SUM(total_tokens), 0) FROM request_logs WHERE caller_id = ? AND timestamp >= ?`,
+		keyID, sinceRFC3339,
+	).Scan(&sum)
+	return sum.Int64
+}
+
+func (s *SQLiteStore) UsageSummary(days int) UsageReport {
+	days = normalizeUsageDays(days)
+	now := time.Now().UTC()
+	sinceDate := now.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	sinceTS := sinceDate + "T00:00:00Z"
+	todayStart := now.Format("2006-01-02") + "T00:00:00Z"
+	monthStart := now.Format("2006-01") + "-01T00:00:00Z"
+
+	dailyMap := make(map[string]*UsageDailyPoint, days)
+	for i := days - 1; i >= 0; i-- {
+		d := now.AddDate(0, 0, -i).Format("2006-01-02")
+		dailyMap[d] = &UsageDailyPoint{Date: d}
+	}
+	keyMap := make(map[string]*UsageKeyStat)
+	svcMap := make(map[string]*UsageServiceStat)
+
+	var totalReqs, totalErrs, totalToks int64
+
+	// 1. 每日趋势（仅推理路径）
+	if rows, err := s.db.Query(`
+		SELECT substr(timestamp, 1, 10) AS day,
+		       COUNT(*) AS reqs,
+		       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errs,
+		       COALESCE(SUM(total_tokens), 0) AS toks
+		FROM request_logs
+		WHERE timestamp >= ? AND path IN ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank')
+		GROUP BY day
+	`, sinceTS); err == nil {
+		for rows.Next() {
+			var day string
+			var reqs, errs, toks int64
+			if rows.Scan(&day, &reqs, &errs, &toks) == nil {
+				if dp, ok := dailyMap[day]; ok {
+					dp.Requests = reqs
+					dp.Errors = errs
+					dp.TotalTokens = toks
+				}
+				totalReqs += reqs
+				totalErrs += errs
+				totalToks += toks
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 2. 按 API Key 汇总周期用量 + 当日/当月 Token 消耗
+	if rows, err := s.db.Query(`
+		SELECT caller_id,
+		       MAX(caller_name) AS name,
+		       SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) AS reqs,
+		       SUM(CASE WHEN timestamp >= ? AND status >= 400 THEN 1 ELSE 0 END) AS errs,
+		       COALESCE(SUM(CASE WHEN timestamp >= ? THEN total_tokens ELSE 0 END), 0) AS toks,
+		       COALESCE(SUM(CASE WHEN timestamp >= ? THEN total_tokens ELSE 0 END), 0) AS day_toks,
+		       COALESCE(SUM(CASE WHEN timestamp >= ? THEN total_tokens ELSE 0 END), 0) AS month_toks
+		FROM request_logs
+		WHERE caller_id != '' AND path IN ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank')
+		  AND (timestamp >= ? OR timestamp >= ?)
+		GROUP BY caller_id
+	`, sinceTS, sinceTS, sinceTS, todayStart, monthStart, sinceTS, monthStart); err == nil {
+		for rows.Next() {
+			var ks UsageKeyStat
+			if rows.Scan(&ks.KeyID, &ks.KeyName, &ks.Requests, &ks.Errors, &ks.TotalTokens, &ks.DailyTokens, &ks.MonthlyTokens) == nil {
+				cp := ks
+				keyMap[ks.KeyID] = &cp
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 3. 按服务/模型汇总
+	if rows, err := s.db.Query(`
+		SELECT CASE WHEN service != '' THEN service WHEN model != '' THEN model ELSE '(unknown)' END AS svc,
+		       COUNT(*) AS reqs,
+		       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errs,
+		       COALESCE(SUM(total_tokens), 0) AS toks
+		FROM request_logs
+		WHERE timestamp >= ? AND path IN ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank')
+		GROUP BY svc
+	`, sinceTS); err == nil {
+		for rows.Next() {
+			var ss UsageServiceStat
+			if rows.Scan(&ss.Service, &ss.Requests, &ss.Errors, &ss.TotalTokens) == nil {
+				cp := ss
+				svcMap[ss.Service] = &cp
+			}
+		}
+		_ = rows.Close()
+	}
+
+	return buildUsageReport(days, totalReqs, totalErrs, totalToks, dailyMap, keyMap, svcMap)
 }

@@ -27,8 +27,15 @@ type Store interface {
 	ListAPIKeys() []APIKeyRecord
 	FindAPIKeyByHash(hash string) (APIKeyRecord, bool)
 	CreateAPIKey(name string, qps int, allowedServices []string) (APIKeyRecord, string)
+	UpdateAPIKeyLimits(id string, dailyTokenLimit, monthlyTokenLimit int64) bool
 	RecordAPIKeyUsage(id string, failed bool, promptTokens, completionTokens, totalTokens int64)
 	RevokeAPIKey(id string) bool
+
+	// Node Enrollment Tokens
+	ListEnrollmentTokens() []EnrollmentToken
+	CreateEnrollmentToken(name, role string, maxUses int, ttl time.Duration) (EnrollmentToken, string)
+	ConsumeEnrollmentToken(tokenHash string) (EnrollmentToken, error)
+	RevokeEnrollmentToken(id string) bool
 
 	// Model Registry & Deployments
 	ListModels() []RegisteredModel
@@ -74,8 +81,9 @@ type persistentState struct {
 	Models          []RegisteredModel       `json:"models"`
 	Deployments     []ServiceDeployment     `json:"deployments"`
 	Services        []UnifiedService        `json:"services,omitempty"`
-	APIKeys         []APIKeyRecord          `json:"api_keys"`
-	LegacyUpstreams []config.UpstreamConfig `json:"upstreams,omitempty"` // 兼容读取旧版文件，加载后自动合并至 endpoints
+	APIKeys          []APIKeyRecord          `json:"api_keys"`
+	EnrollmentTokens []EnrollmentToken       `json:"enrollment_tokens,omitempty"`
+	LegacyUpstreams  []config.UpstreamConfig `json:"upstreams,omitempty"` // 兼容读取旧版文件，加载后自动合并至 endpoints
 	Endpoints       []ExternalEndpoint      `json:"endpoints"`
 	Alerts          []Alert                 `json:"alerts"`
 	AlertWebhookURL string                  `json:"alert_webhook_url,omitempty"`

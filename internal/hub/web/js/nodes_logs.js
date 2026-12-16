@@ -1,4 +1,4 @@
-import { $ } from "./dom.js";
+import { $, copyToClipboard } from "./dom.js";
 import { apiFetch } from "./api.js";
 import { state, slicePage, navigateToView } from "./state.js";
 
@@ -328,12 +328,114 @@ export async function fetchLogs() {
   }
 }
 
+async function refreshEnrollmentTokens() {
+  const box = $("enroll-tokens-list");
+  if (!box) return;
+  try {
+    const res = await apiFetch("/api/v1/enrollment-tokens");
+    const data = await res.json();
+    const list = data.tokens || [];
+    box.innerHTML = "";
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "No enrollment tokens yet. Generate one above to add a new node.";
+      box.appendChild(empty);
+      return;
+    }
+    list.forEach((tok) => {
+      const row = document.createElement("div");
+      row.className = "item-row";
+      const left = document.createElement("div");
+      left.className = "item-main";
+      const titleRow = document.createElement("div");
+      titleRow.className = "badge-row";
+      const strong = document.createElement("strong");
+      strong.textContent = tok.name || tok.id;
+      titleRow.appendChild(strong);
+      const roleB = document.createElement("span");
+      roleB.className = "badge " + (tok.role === "cloud" ? "badge-blue" : "badge-neutral");
+      roleB.textContent = "role:" + (tok.role || "edge");
+      titleRow.appendChild(roleB);
+      const usesText = tok.max_uses > 0 ? `${tok.used_count}/${tok.max_uses} uses` : `${tok.used_count}/∞ uses`;
+      const exhausted = tok.max_uses > 0 && tok.used_count >= tok.max_uses;
+      const expired = tok.expires_at && new Date(tok.expires_at).getTime() < Date.now();
+      const stB = document.createElement("span");
+      stB.className = "badge " + (expired || exhausted ? "badge-amber" : "badge-green");
+      stB.textContent = expired ? "expired" : exhausted ? "used" : usesText;
+      titleRow.appendChild(stB);
+      left.appendChild(titleRow);
+
+      const meta = document.createElement("div");
+      meta.className = "item-meta";
+      meta.textContent = `${tok.token_prefix}… · expires ${tok.expires_at ? tok.expires_at.replace("T", " ") : "-"} · created ${tok.created_at ? tok.created_at.replace("T", " ") : "-"}`;
+      left.appendChild(meta);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger btn-xs";
+      delBtn.textContent = "Revoke";
+      delBtn.addEventListener("click", async () => {
+        await apiFetch(`/api/v1/enrollment-tokens?id=${encodeURIComponent(tok.id)}`, { method: "DELETE" });
+        refreshEnrollmentTokens();
+      });
+      row.appendChild(left);
+      row.appendChild(delBtn);
+      box.appendChild(row);
+    });
+  } catch (err) {
+    box.textContent = "Failed to load enrollment tokens: " + err.message;
+  }
+}
+
+function openEnrollModal() {
+  $("enroll-modal-err").textContent = "";
+  $("enroll-result-box").classList.add("hidden");
+  $("enroll-modal").classList.remove("hidden");
+  refreshEnrollmentTokens();
+}
+
+function closeEnrollModal() {
+  $("enroll-modal").classList.add("hidden");
+}
+
 export function initNodesAndLogsEvents() {
   $("clear-action-btn").addEventListener("click", () => {
     $("action-output").textContent = "";
   });
   $("fetch-logs-btn").addEventListener("click", fetchLogs);
   $("log-source-select").addEventListener("change", fetchLogs);
+
+  if ($("open-enroll-modal-btn")) {
+    $("open-enroll-modal-btn").addEventListener("click", openEnrollModal);
+    $("close-enroll-modal-btn").addEventListener("click", closeEnrollModal);
+    $("copy-enroll-cmd").addEventListener("click", () => {
+      copyToClipboard($("enroll-cmd-value").textContent, $("copy-enroll-cmd"));
+    });
+    $("enroll-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("enroll-modal-err").textContent = "";
+      const name = $("enroll-name").value.trim() || "node-join";
+      const role = $("enroll-role").value || "edge";
+      const ttl_minutes = parseInt($("enroll-ttl").value, 10) || 30;
+      const rawMax = parseInt($("enroll-max-uses").value, 10);
+      const max_uses = Number.isNaN(rawMax) ? 1 : rawMax;
+      const res = await apiFetch("/api/v1/enrollment-tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, role, ttl_minutes, max_uses }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("enroll-modal-err").textContent = data.error || "Failed to generate enrollment token";
+        return;
+      }
+      $("enroll-cmd-value").textContent = data.join_command || "";
+      $("enroll-result-box").classList.remove("hidden");
+      $("enroll-name").value = "";
+      refreshEnrollmentTokens();
+    });
+  }
 
   $("close-act-modal-btn").addEventListener("click", closeActionModal);
   $("cancel-act-modal-btn").addEventListener("click", closeActionModal);

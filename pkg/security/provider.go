@@ -14,6 +14,7 @@ import (
 type Config struct {
 	Mode              string            `json:"mode"` // "tls" (default) | "insecure" | custom provider name
 	CACertFile        string            `json:"ca_cert_file,omitempty"`
+	CAKeyFile         string            `json:"ca_key_file,omitempty"` // 可选：供 Hub 签发 Agent 接入证书使用；留空时自动尝试同目录 ca.key
 	CertFile          string            `json:"cert_file,omitempty"`
 	KeyFile           string            `json:"key_file,omitempty"`
 	RequireClientCert bool              `json:"require_client_cert,omitempty"`

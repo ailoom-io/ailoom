@@ -163,10 +163,33 @@ export function renderAPIKeys(keys) {
     const errs = k.error_count || 0;
     const toks = k.total_tokens || 0;
     const lastUsed = k.last_used_at ? k.last_used_at.replace("T", " ") : "never";
-    meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · tokens=${toks} · last_used=${lastUsed} · created ${k.created_at}`;
+    meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · tokens=${formatNum(toks)} · last_used=${lastUsed} · created ${k.created_at}`;
     left.appendChild(titleRow);
     left.appendChild(code);
     left.appendChild(meta);
+
+    if ((k.daily_token_limit || 0) > 0 || (k.monthly_token_limit || 0) > 0) {
+      const qWrap = document.createElement("div");
+      qWrap.className = "quota-bars";
+      const addBar = (label, used, limit) => {
+        if (!limit || limit <= 0) return;
+        const pct = Math.min(100, Math.round((used / limit) * 100));
+        const item = document.createElement("div");
+        item.className = "quota-bar-item";
+        item.textContent = `${label}: ${formatNum(used)} / ${formatNum(limit)} (${pct}%)`;
+        const track = document.createElement("div");
+        track.className = "progress-track";
+        const fill = document.createElement("div");
+        fill.className = "progress-fill" + (pct >= 100 ? " danger" : pct >= 80 ? " warn" : "");
+        fill.style.width = pct + "%";
+        track.appendChild(fill);
+        item.appendChild(track);
+        qWrap.appendChild(item);
+      };
+      addBar("Daily", k.daily_tokens || 0, k.daily_token_limit || 0);
+      addBar("Monthly", k.monthly_tokens || 0, k.monthly_token_limit || 0);
+      left.appendChild(qWrap);
+    }
 
     const right = document.createElement("div");
     right.className = "action-row";
@@ -179,6 +202,13 @@ export function renderAPIKeys(keys) {
       copyBtn.addEventListener("click", () => copyToClipboard(cachedSecret, copyBtn));
       right.appendChild(copyBtn);
     }
+    const quotaBtn = document.createElement("button");
+    quotaBtn.type = "button";
+    quotaBtn.className = "btn btn-secondary";
+    quotaBtn.textContent = "Quota";
+    quotaBtn.addEventListener("click", () => openQuotaModal(k));
+    right.appendChild(quotaBtn);
+
     const delBtn = document.createElement("button");
     delBtn.className = "btn btn-danger";
     delBtn.textContent = "Revoke";
@@ -453,13 +483,15 @@ export function initServicesUpstreamsKeysEvents() {
     $("key-modal-err").textContent = "";
     const name = $("key-name").value.trim() || "app-client";
     const qps_limit = parseInt($("key-qps").value, 10) || 60;
+    const daily_token_limit = Math.max(0, parseInt($("key-daily-limit")?.value || "0", 10) || 0);
+    const monthly_token_limit = Math.max(0, parseInt($("key-monthly-limit")?.value || "0", 10) || 0);
     const allowed_services = Array.from($("key-services-list").querySelectorAll("input[type=checkbox]:checked")).map(
       (cb) => cb.value,
     );
     const res = await apiFetch("/api/v1/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, qps_limit, allowed_services }),
+      body: JSON.stringify({ name, qps_limit, daily_token_limit, monthly_token_limit, allowed_services }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -472,9 +504,40 @@ export function initServicesUpstreamsKeysEvents() {
       $("new-key-box").classList.remove("hidden");
     }
     $("key-name").value = "";
+    if ($("key-daily-limit")) $("key-daily-limit").value = "0";
+    if ($("key-monthly-limit")) $("key-monthly-limit").value = "0";
     closeKeyModal();
     triggerRefresh();
   });
+
+  if ($("close-quota-modal-btn")) {
+    $("close-quota-modal-btn").addEventListener("click", closeQuotaModal);
+    $("cancel-quota-modal-btn").addEventListener("click", closeQuotaModal);
+    $("key-quota-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!editingQuotaKeyID) return;
+      $("quota-modal-err").textContent = "";
+      const daily_token_limit = Math.max(0, parseInt($("quota-daily-limit").value || "0", 10) || 0);
+      const monthly_token_limit = Math.max(0, parseInt($("quota-monthly-limit").value || "0", 10) || 0);
+      const res = await apiFetch("/api/v1/keys", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: editingQuotaKeyID, daily_token_limit, monthly_token_limit }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $("quota-modal-err").textContent = data.error || "Failed to update quota";
+        return;
+      }
+      closeQuotaModal();
+      triggerRefresh();
+    });
+  }
+
+  if ($("usage-days-select")) {
+    $("usage-days-select").addEventListener("change", fetchUsageAnalytics);
+    $("refresh-usage-btn").addEventListener("click", fetchUsageAnalytics);
+  }
 
   $("copy-new-key").addEventListener("click", () => {
     const value = $("new-key-value").textContent;
@@ -550,5 +613,124 @@ export function initServicesUpstreamsKeysEvents() {
     $("up-models").value = "";
     closeUpModal();
     triggerRefresh();
+  });
+}
+
+let editingQuotaKeyID = "";
+
+function formatNum(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(2) + "M";
+  if (num >= 10_000) return (num / 1_000).toFixed(1) + "k";
+  return num.toLocaleString();
+}
+
+function openQuotaModal(k) {
+  editingQuotaKeyID = k.id;
+  $("quota-modal-title").textContent = `Edit Quota — ${k.name}`;
+  $("quota-daily-limit").value = String(k.daily_token_limit || 0);
+  $("quota-monthly-limit").value = String(k.monthly_token_limit || 0);
+  $("quota-modal-err").textContent = "";
+  $("key-quota-modal").classList.remove("hidden");
+}
+
+function closeQuotaModal() {
+  editingQuotaKeyID = "";
+  $("key-quota-modal").classList.add("hidden");
+}
+
+export async function fetchUsageAnalytics() {
+  const summaryEl = $("usage-summary-row");
+  const chartEl = $("usage-daily-chart");
+  const svcsEl = $("usage-services-list");
+  if (!summaryEl || !chartEl || !svcsEl) return;
+  const days = parseInt($("usage-days-select")?.value || "7", 10) || 7;
+  try {
+    const res = await apiFetch(`/api/v1/usage?days=${days}`);
+    if (!res.ok) return;
+    const report = await res.json();
+    renderUsageAnalytics(report);
+  } catch {
+    // ignore transient refresh errors
+  }
+}
+
+function renderUsageAnalytics(report) {
+  const summaryEl = $("usage-summary-row");
+  const chartEl = $("usage-daily-chart");
+  const svcsEl = $("usage-services-list");
+  summaryEl.innerHTML = "";
+  chartEl.innerHTML = "";
+  svcsEl.innerHTML = "";
+
+  const errRate = report.total_requests > 0 ? ((report.total_errors / report.total_requests) * 100).toFixed(1) : "0.0";
+  [
+    ["Requests", formatNum(report.total_requests || 0)],
+    ["Total Tokens", formatNum(report.total_tokens || 0)],
+    ["Errors", `${report.total_errors || 0} (${errRate}%)`],
+    ["Active Keys", String((report.by_key || []).length)],
+  ].forEach(([label, val]) => {
+    const chip = document.createElement("div");
+    chip.className = "usage-stat-chip";
+    chip.textContent = label;
+    const strong = document.createElement("strong");
+    strong.textContent = val;
+    chip.appendChild(strong);
+    summaryEl.appendChild(chip);
+  });
+
+  const daily = report.daily || [];
+  const maxMetric = Math.max(
+    1,
+    ...daily.map((d) => (report.total_tokens > 0 ? d.total_tokens : d.requests)),
+  );
+  daily.forEach((d) => {
+    const metric = report.total_tokens > 0 ? d.total_tokens : d.requests;
+    const pct = Math.max(2, Math.round((metric / maxMetric) * 100));
+    const col = document.createElement("div");
+    col.className = "usage-bar-col";
+    col.title = `${d.date}: ${d.requests} reqs, ${d.errors} errs, ${d.total_tokens} tokens`;
+
+    const val = document.createElement("div");
+    val.className = "usage-bar-val";
+    val.textContent = metric > 0 ? formatNum(metric) : "";
+    const track = document.createElement("div");
+    track.className = "usage-bar-track";
+    const fill = document.createElement("div");
+    fill.className = "usage-bar-fill";
+    fill.style.height = (metric > 0 ? pct : 2) + "%";
+    if (metric === 0) fill.style.opacity = "0.25";
+    track.appendChild(fill);
+    const lbl = document.createElement("div");
+    lbl.className = "usage-bar-date";
+    lbl.textContent = d.date.slice(5);
+    col.appendChild(val);
+    col.appendChild(track);
+    col.appendChild(lbl);
+    chartEl.appendChild(col);
+  });
+
+  const bySvc = report.by_service || [];
+  if (!bySvc.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "No inference usage recorded in this period.";
+    svcsEl.appendChild(empty);
+    return;
+  }
+  bySvc.slice(0, 8).forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "item-row";
+    const left = document.createElement("div");
+    left.className = "item-main";
+    const strong = document.createElement("strong");
+    strong.textContent = s.service;
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = `requests=${formatNum(s.requests)} · errors=${s.errors} · tokens=${formatNum(s.total_tokens)}`;
+    left.appendChild(strong);
+    left.appendChild(meta);
+    row.appendChild(left);
+    svcsEl.appendChild(row);
   });
 }

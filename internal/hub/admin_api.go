@@ -33,6 +33,9 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/deployments/restart", s.handleDeploymentRestart)
 	mux.HandleFunc("/api/v1/services", s.handleAdminServices)
 	mux.HandleFunc("/api/v1/keys", s.handleAdminKeys)
+	mux.HandleFunc("/api/v1/usage", s.handleUsageAnalytics)
+	mux.HandleFunc("/api/v1/enrollment-tokens", s.handleEnrollmentTokens)
+	mux.HandleFunc("/api/v1/nodes/enroll", s.handleNodeEnroll)
 	mux.HandleFunc("/api/v1/upstreams", s.handleAdminUpstreams)
 	mux.HandleFunc("/api/v1/upstreams/test", s.handleTestUpstream)
 	mux.HandleFunc("/api/v1/endpoints", s.handleAdminEndpoints)
@@ -676,17 +679,26 @@ func toInt32Slice(in []int) []int32 {
 func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		// 哈希也不出网：列表只暴露前缀与后四位，便于人工识别。
+		// 哈希也不出网：列表只暴露前缀与后四位，并动态补齐当日/当月 Token 消耗。
 		list := s.store.ListAPIKeys()
+		nowUTC := time.Now().UTC()
+		dayStart := nowUTC.Format("2006-01-02") + "T00:00:00Z"
+		monthStart := nowUTC.Format("2006-01") + "-01T00:00:00Z"
 		for i := range list {
 			list[i].KeyHash = ""
+			if s.reqLogs != nil {
+				list[i].DailyTokens = s.reqLogs.KeyTokenUsageSince(list[i].ID, dayStart)
+				list[i].MonthlyTokens = s.reqLogs.KeyTokenUsageSince(list[i].ID, monthStart)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"keys": list})
 	case http.MethodPost:
 		var req struct {
-			Name            string   `json:"name"`
-			QPSLimit        int      `json:"qps_limit"`
-			AllowedServices []string `json:"allowed_services"`
+			Name              string   `json:"name"`
+			QPSLimit          int      `json:"qps_limit"`
+			DailyTokenLimit   int64    `json:"daily_token_limit"`
+			MonthlyTokenLimit int64    `json:"monthly_token_limit"`
+			AllowedServices   []string `json:"allowed_services"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -696,19 +708,47 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 			req.Name = "app-client"
 		}
 		rec, secret := s.store.CreateAPIKey(req.Name, req.QPSLimit, req.AllowedServices)
-		s.logger.Infof("issued API key id=%s name=%s prefix=%s scope=%v", rec.ID, rec.Name, rec.KeyPrefix, rec.AllowedServices)
+		if req.DailyTokenLimit > 0 || req.MonthlyTokenLimit > 0 {
+			s.store.UpdateAPIKeyLimits(rec.ID, req.DailyTokenLimit, req.MonthlyTokenLimit)
+			rec.DailyTokenLimit = req.DailyTokenLimit
+			rec.MonthlyTokenLimit = req.MonthlyTokenLimit
+		}
+		s.logger.Infof("issued API key id=%s name=%s prefix=%s scope=%v daily_limit=%d monthly_limit=%d",
+			rec.ID, rec.Name, rec.KeyPrefix, rec.AllowedServices, rec.DailyTokenLimit, rec.MonthlyTokenLimit)
 		// 明文 Key 只在这里返回一次，并禁止缓存。
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"id":               rec.ID,
-			"name":             rec.Name,
-			"qps_limit":        rec.QPSLimit,
-			"allowed_services": rec.AllowedServices,
-			"active":           rec.Active,
-			"created_at":       rec.CreatedAt,
-			"key_prefix":       rec.KeyPrefix,
-			"key_last4":        rec.KeyLast4,
-			"secret":           secret,
+			"id":                  rec.ID,
+			"name":                rec.Name,
+			"qps_limit":           rec.QPSLimit,
+			"daily_token_limit":   rec.DailyTokenLimit,
+			"monthly_token_limit": rec.MonthlyTokenLimit,
+			"allowed_services":    rec.AllowedServices,
+			"active":              rec.Active,
+			"created_at":          rec.CreatedAt,
+			"key_prefix":          rec.KeyPrefix,
+			"key_last4":           rec.KeyLast4,
+			"secret":              secret,
+		})
+	case http.MethodPatch, http.MethodPut:
+		var req struct {
+			ID                string `json:"id"`
+			DailyTokenLimit   int64  `json:"daily_token_limit"`
+			MonthlyTokenLimit int64  `json:"monthly_token_limit"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if strings.TrimSpace(req.ID) == "" || !s.store.UpdateAPIKeyLimits(req.ID, req.DailyTokenLimit, req.MonthlyTokenLimit) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "key not found"})
+			return
+		}
+		s.logger.Infof("updated API key quota id=%s daily_limit=%d monthly_limit=%d", req.ID, req.DailyTokenLimit, req.MonthlyTokenLimit)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":                  req.ID,
+			"daily_token_limit":   req.DailyTokenLimit,
+			"monthly_token_limit": req.MonthlyTokenLimit,
 		})
 	case http.MethodDelete:
 		id := r.URL.Query().Get("id")
