@@ -58,6 +58,11 @@ func (p *pendingInference) close() {
 	p.mu.Unlock()
 }
 
+type pendingDeploy struct {
+	ch       chan *ailoomv1.DeployResult
+	activity chan struct{}
+}
+
 // NodeSession manages the active reverse gRPC streams for a single connected edge node.
 type NodeSession struct {
 	mu         sync.RWMutex
@@ -72,7 +77,7 @@ type NodeSession struct {
 	ctrlMu         sync.Mutex
 	ctrlStream     ailoomv1.TunnelService_ControlStreamServer
 	pendingActions map[string]chan *ailoomv1.ActionResult
-	pendingDeploys map[string]chan *ailoomv1.DeployResult
+	pendingDeploys map[string]*pendingDeploy
 
 	inferMu           sync.Mutex
 	inferStream       ailoomv1.TunnelService_InferenceStreamServer
@@ -86,7 +91,7 @@ func newNodeSession(info protocol.NodeInfo, ctrlStream ailoomv1.TunnelService_Co
 		kickCh:            make(chan struct{}),
 		ctrlStream:        ctrlStream,
 		pendingActions:    make(map[string]chan *ailoomv1.ActionResult),
-		pendingDeploys:    make(map[string]chan *ailoomv1.DeployResult),
+		pendingDeploys:    make(map[string]*pendingDeploy),
 		pendingInferences: make(map[string]*pendingInference),
 	}
 }
@@ -223,26 +228,38 @@ func (s *NodeSession) deletePendingAction(reqID string) {
 func (s *NodeSession) Deploy(ctx context.Context, req *ailoomv1.DeployModelRequest) (*ailoomv1.DeployResult, error) {
 	return s.invokeDeploy(ctx, &ailoomv1.HubControlFrame{
 		Payload: &ailoomv1.HubControlFrame_DeployModel{DeployModel: req},
-	})
+	}, 0)
+}
+
+// DeployWithIdleTimeout sends a DEPLOY_MODEL frame and resets its stall timer whenever
+// DeployProgress frames arrive from the Agent. A multi-hour download never times out
+// as long as progress keeps arriving; only an idle stall exceeding idleTimeout fails.
+func (s *NodeSession) DeployWithIdleTimeout(ctx context.Context, req *ailoomv1.DeployModelRequest, idleTimeout time.Duration) (*ailoomv1.DeployResult, error) {
+	return s.invokeDeploy(ctx, &ailoomv1.HubControlFrame{
+		Payload: &ailoomv1.HubControlFrame_DeployModel{DeployModel: req},
+	}, idleTimeout)
 }
 
 // Unload sends an UNLOAD_MODEL frame and waits for the matching DeployResult.
 func (s *NodeSession) Unload(ctx context.Context, req *ailoomv1.UnloadModelRequest) (*ailoomv1.DeployResult, error) {
 	return s.invokeDeploy(ctx, &ailoomv1.HubControlFrame{
 		Payload: &ailoomv1.HubControlFrame_UnloadModel{UnloadModel: req},
-	})
+	}, 0)
 }
 
-func (s *NodeSession) invokeDeploy(ctx context.Context, frame *ailoomv1.HubControlFrame) (*ailoomv1.DeployResult, error) {
+func (s *NodeSession) invokeDeploy(ctx context.Context, frame *ailoomv1.HubControlFrame, idleTimeout time.Duration) (*ailoomv1.DeployResult, error) {
 	reqID := newRequestID()
-	ch := make(chan *ailoomv1.DeployResult, 1)
+	pd := &pendingDeploy{
+		ch:       make(chan *ailoomv1.DeployResult, 1),
+		activity: make(chan struct{}, 1),
+	}
 
 	s.ctrlMu.Lock()
 	if s.ctrlStream == nil {
 		s.ctrlMu.Unlock()
 		return nil, fmt.Errorf("node control stream unavailable")
 	}
-	s.pendingDeploys[reqID] = ch
+	s.pendingDeploys[reqID] = pd
 	frame.RequestId = reqID
 	frame.TimestampUnixMs = time.Now().UnixMilli()
 	err := s.ctrlStream.Send(frame)
@@ -253,28 +270,67 @@ func (s *NodeSession) invokeDeploy(ctx context.Context, frame *ailoomv1.HubContr
 		return nil, fmt.Errorf("send deploy frame: %w", err)
 	}
 
-	select {
-	case res, ok := <-ch:
-		if !ok {
-			return nil, fmt.Errorf("node disconnected before deploy result")
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if idleTimeout > 0 {
+		timer = time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+
+	for {
+		select {
+		case res, ok := <-pd.ch:
+			if !ok {
+				return nil, fmt.Errorf("node disconnected before deploy result")
+			}
+			return res, nil
+		case <-pd.activity:
+			if timer != nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idleTimeout)
+			}
+		case <-timerC:
+			s.deletePendingDeploy(reqID)
+			return nil, fmt.Errorf("deploy stalled: no progress for %s", idleTimeout)
+		case <-ctx.Done():
+			s.deletePendingDeploy(reqID)
+			return nil, ctx.Err()
 		}
-		return res, nil
-	case <-ctx.Done():
-		s.deletePendingDeploy(reqID)
-		return nil, ctx.Err()
+	}
+}
+
+// TouchDeploy resets the idle watchdog for an in-flight deployment when progress arrives.
+func (s *NodeSession) TouchDeploy(reqID string) {
+	if reqID == "" {
+		return
+	}
+	s.ctrlMu.Lock()
+	pd, ok := s.pendingDeploys[reqID]
+	s.ctrlMu.Unlock()
+	if ok {
+		select {
+		case pd.activity <- struct{}{}:
+		default:
+		}
 	}
 }
 
 func (s *NodeSession) DeliverDeployResult(reqID string, res *ailoomv1.DeployResult) {
 	s.ctrlMu.Lock()
-	ch, ok := s.pendingDeploys[reqID]
+	pd, ok := s.pendingDeploys[reqID]
 	if ok {
 		delete(s.pendingDeploys, reqID)
 	}
 	s.ctrlMu.Unlock()
 	if ok {
-		ch <- res
-		close(ch)
+		pd.ch <- res
+		close(pd.ch)
 	}
 }
 
@@ -399,8 +455,8 @@ func (s *NodeSession) CloseControl(stream ailoomv1.TunnelService_ControlStreamSe
 		close(ch)
 		delete(s.pendingActions, id)
 	}
-	for id, ch := range s.pendingDeploys {
-		close(ch)
+	for id, pd := range s.pendingDeploys {
+		close(pd.ch)
 		delete(s.pendingDeploys, id)
 	}
 	s.ctrlMu.Unlock()

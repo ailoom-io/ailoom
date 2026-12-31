@@ -31,6 +31,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/deployments", s.handleAdminDeployments)
 	mux.HandleFunc("/api/v1/deployments/weight", s.handleDeploymentWeight)
 	mux.HandleFunc("/api/v1/deployments/restart", s.handleDeploymentRestart)
+	mux.HandleFunc("/api/v1/deployments/retry", s.handleDeploymentRetry)
 	mux.HandleFunc("/api/v1/services", s.handleAdminServices)
 	mux.HandleFunc("/api/v1/keys", s.handleAdminKeys)
 	mux.HandleFunc("/api/v1/usage", s.handleUsageAnalytics)
@@ -475,17 +476,15 @@ func (s *Server) deployOne(ctx context.Context, dep ServiceDeployment, index int
 	if !online {
 		return replicaDeployResult{Status: "failed", InstanceID: instanceID, LastError: "node went offline before deploy"}
 	}
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	res, err := sess.Deploy(callCtx, &ailoomv1.DeployModelRequest{
+	res, err := sess.DeployWithIdleTimeout(ctx, &ailoomv1.DeployModelRequest{
 		ModelId:      dep.ModelID,
-		SourceUrl:    s.signModelDownloadURL(dep.SourceURL, 2*time.Hour),
+		SourceUrl:    s.signModelDownloadURL(dep.SourceURL, 12*time.Hour),
 		Sha256:       dep.SHA256,
 		Backend:      dep.Backend,
 		Engine:       dep.Engine,
 		Gpus:         toInt32Slice(replica.GPUs),
 		ReplicaIndex: int32(index),
-	})
+	}, timeout)
 	switch {
 	case err != nil:
 		return replicaDeployResult{Status: "failed", InstanceID: instanceID, LastError: err.Error()}
@@ -531,6 +530,74 @@ func (s *Server) handleDeploymentWeight(w http.ResponseWriter, r *http.Request) 
 	}
 	s.logger.Infof("deployment weight updated id=%s model=%s weight=%d", updated.ID, updated.ModelID, updated.Weight)
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// updateDeploymentProgress 将 Agent 上报的实时下载/校验/启动进度同步到正在部署中的记录。
+func (s *Server) updateDeploymentProgress(nodeID, modelID, stage string, pct float32, msg string) {
+	if modelID == "" {
+		return
+	}
+	for _, dep := range s.store.ListDeployments() {
+		if dep.ModelID != modelID || dep.Status != "deploying" {
+			continue
+		}
+		matched := dep.NodeID == nodeID
+		if !matched {
+			for _, r := range dep.ReplicaSet {
+				if r.NodeID == nodeID {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		s.store.MutateDeployment(dep.ID, func(d *ServiceDeployment) {
+			if d.Status != "deploying" {
+				return
+			}
+			d.Stage = stage
+			d.Progress = pct
+			d.ProgressMsg = msg
+		})
+	}
+}
+
+// handleDeploymentRetry 重新下发失败的部署副本（Agent 会自动基于本地 .part 文件执行 HTTP Range 断点续传）。
+func (s *Server) handleDeploymentRetry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	dep, ok := s.store.GetDeployment(req.ID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "deployment not found"})
+		return
+	}
+	updated, _ := s.store.MutateDeployment(dep.ID, func(d *ServiceDeployment) {
+		d.Status = "deploying"
+		d.Stage = "retrying"
+		d.Progress = 0
+		d.ProgressMsg = "re-dispatching to node (resuming partial download if present)..."
+		d.LastError = ""
+		for i := range d.ReplicaSet {
+			if d.ReplicaSet[i].Status != "running" {
+				d.ReplicaSet[i].Status = "deploying"
+				d.ReplicaSet[i].LastError = ""
+			}
+		}
+	})
+	go s.executeDeployment(s.backgroundCtx(), updated)
+	s.logger.Infof("deployment retry accepted id=%s model=%s", updated.ID, updated.ModelID)
+	writeJSON(w, http.StatusAccepted, updated)
 }
 
 // handleDeploymentRestart 滚动重启：逐个副本「卸载 → 按原落点重新拉起」。
@@ -684,9 +751,13 @@ func (s *Server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		// 哈希也不出网：列表只暴露前缀与后四位，并动态补齐当日/当月 Token 消耗。
 		list := s.store.ListAPIKeys()
-		nowUTC := time.Now().UTC()
-		dayStart := nowUTC.Format("2006-01-02") + "T00:00:00Z"
-		monthStart := nowUTC.Format("2006-01") + "-01T00:00:00Z"
+		loc := s.statsLoc
+		if loc == nil {
+			loc = time.Local
+		}
+		nowLoc := time.Now().In(loc)
+		dayStart := time.Date(nowLoc.Year(), nowLoc.Month(), nowLoc.Day(), 0, 0, 0, 0, loc).Format(time.RFC3339)
+		monthStart := time.Date(nowLoc.Year(), nowLoc.Month(), 1, 0, 0, 0, 0, loc).Format(time.RFC3339)
 		for i := range list {
 			list[i].KeyHash = ""
 			if s.reqLogs != nil {

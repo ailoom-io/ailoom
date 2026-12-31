@@ -61,12 +61,19 @@ func (s *Server) handleEnrollmentTokens(w http.ResponseWriter, r *http.Request) 
 		rec.TokenHash = ""
 		s.logger.Infof("created enrollment token id=%s name=%s role=%s max_uses=%d expires=%s", rec.ID, rec.Name, rec.Role, rec.MaxUses, rec.ExpiresAt)
 
-		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			scheme = "https"
+		hubURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicHTTPURL), "/")
+		if hubURL == "" {
+			scheme := "http"
+			if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+				scheme = "https"
+			}
+			hubURL = fmt.Sprintf("%s://%s", scheme, r.Host)
 		}
-		hubURL := fmt.Sprintf("%s://%s", scheme, r.Host)
-		joinCmd := fmt.Sprintf("./ailoom-agent join --hub %s --token %s --run", hubURL, secret)
+		joinCmd := fmt.Sprintf("./ailoom-agent join --hub %s --token %s", hubURL, secret)
+		if pubGRPC := strings.TrimSpace(s.cfg.PublicGRPCAddr); pubGRPC != "" {
+			joinCmd += " --grpc " + pubGRPC
+		}
+		joinCmd += " --run"
 
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, map[string]any{
@@ -189,6 +196,7 @@ func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
 		"node_id":     req.NodeID,
 		"role":        tok.Role,
 		"grpc_port":   s.effectiveGRPCPort(),
+		"grpc_addr":   strings.TrimSpace(s.cfg.PublicGRPCAddr),
 		"tls_mode":    tlsMode,
 		"server_name": s.detectHubServerName(),
 	}

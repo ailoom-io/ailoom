@@ -46,7 +46,7 @@ func (s *Server) matchCloudUpstream(modelID string) (ExternalEndpoint, bool) {
 		return ExternalEndpoint{}, false
 	}
 	for _, ep := range s.store.ListAllUpstreams() {
-		if ep.Kind != UpstreamKindCloudAPI || (ep.HealthCheck && ep.Status == "offline") {
+		if ep.Disabled || ep.Kind != UpstreamKindCloudAPI || (ep.HealthCheck && ep.Status == "offline") {
 			continue
 		}
 		for _, m := range ep.Models {
@@ -63,7 +63,7 @@ func (s *Server) matchCloudUpstream(modelID string) (ExternalEndpoint, bool) {
 func (s *Server) findSelfHostedCandidates(modelID string) []ExternalEndpoint {
 	var exact, anyModel []ExternalEndpoint
 	for _, ep := range s.store.ListEndpoints() {
-		if ep.Status != "online" || (ep.Protocol != "" && ep.Protocol != "openai_http") {
+		if ep.Disabled || ep.Status != "online" || (ep.Protocol != "" && ep.Protocol != "openai_http") {
 			continue
 		}
 		if len(ep.Models) == 0 {
@@ -342,6 +342,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		ep, ok := s.store.GetEndpoint(endpointID)
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("external endpoint %q not found", endpointID)})
+			return
+		}
+		if ep.Disabled {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": fmt.Sprintf("external endpoint %q is disabled", ep.Name)})
 			return
 		}
 		if ep.Status == "offline" {

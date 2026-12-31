@@ -25,8 +25,9 @@ type ExternalEndpoint struct {
 	APIKey        string            `json:"api_key,omitempty"`
 	Models        []string          `json:"models"`
 	HealthCheck   bool              `json:"health_check"`      // 是否参与后台周期 /v1/models 探活
+	Disabled      bool              `json:"disabled,omitempty"` // 手动停用：停止周期探活、从路由与 /v1/models 摘除
 	Labels        map[string]string `json:"labels,omitempty"`
-	Status        string            `json:"status"`            // online | offline | unknown
+	Status        string            `json:"status"` // online | offline | disabled | unknown
 	LastLatencyMS int64             `json:"last_latency_ms"`
 	LastCheckAt   string            `json:"last_check_at,omitempty"`
 	LastError     string            `json:"last_error,omitempty"`
@@ -153,6 +154,11 @@ func (s *StateStore) SaveEndpoint(ep ExternalEndpoint) ExternalEndpoint {
 		if ep.Status == "" {
 			ep.Status = "unknown"
 		}
+	}
+	if ep.Disabled {
+		ep.Status = "disabled"
+		ep.LastError = ""
+		ep.LastLatencyMS = 0
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)

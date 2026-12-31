@@ -195,16 +195,20 @@ func (s *SQLiteStore) DeleteDeployment(id string) bool {
 func scanUpstreamRow(scan func(dest ...any) error) (ExternalEndpoint, error) {
 	var ep ExternalEndpoint
 	var modelsJSON, labelsJSON string
-	var hc int
+	var hc, disabled int
 	err := scan(
 		&ep.ID, &ep.Name, &ep.Kind, &ep.Protocol, &ep.BaseURL, &ep.APIKey,
-		&modelsJSON, &hc, &labelsJSON, &ep.Status, &ep.LastLatencyMS,
+		&modelsJSON, &hc, &disabled, &labelsJSON, &ep.Status, &ep.LastLatencyMS,
 		&ep.LastCheckAt, &ep.LastError, &ep.CreatedAt,
 	)
 	if err != nil {
 		return ExternalEndpoint{}, err
 	}
 	ep.HealthCheck = hc != 0
+	ep.Disabled = disabled != 0
+	if ep.Disabled {
+		ep.Status = "disabled"
+	}
 	ep.Models = []string{}
 	if modelsJSON != "" {
 		_ = json.Unmarshal([]byte(modelsJSON), &ep.Models)
@@ -216,7 +220,7 @@ func scanUpstreamRow(scan func(dest ...any) error) (ExternalEndpoint, error) {
 }
 
 func (s *SQLiteStore) ListAllUpstreams() []ExternalEndpoint {
-	rows, err := s.db.Query(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams ORDER BY created_at ASC`)
+	rows, err := s.db.Query(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams ORDER BY created_at ASC`)
 	if err != nil {
 		return nil
 	}
@@ -231,7 +235,7 @@ func (s *SQLiteStore) ListAllUpstreams() []ExternalEndpoint {
 }
 
 func (s *SQLiteStore) ListEndpoints() []ExternalEndpoint {
-	rows, err := s.db.Query(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE kind = ? ORDER BY created_at ASC`, UpstreamKindSelfHosted)
+	rows, err := s.db.Query(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE kind = ? ORDER BY created_at ASC`, UpstreamKindSelfHosted)
 	if err != nil {
 		return nil
 	}
@@ -246,7 +250,7 @@ func (s *SQLiteStore) ListEndpoints() []ExternalEndpoint {
 }
 
 func (s *SQLiteStore) ListUpstreams() []config.UpstreamConfig {
-	rows, err := s.db.Query(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE kind = ? ORDER BY created_at ASC`, UpstreamKindCloudAPI)
+	rows, err := s.db.Query(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE kind = ? ORDER BY created_at ASC`, UpstreamKindCloudAPI)
 	if err != nil {
 		return nil
 	}
@@ -270,7 +274,7 @@ func (s *SQLiteStore) GetEndpoint(idOrName string) (ExternalEndpoint, bool) {
 	if idOrName == "" {
 		return ExternalEndpoint{}, false
 	}
-	row := s.db.QueryRow(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE id = ? OR name = ? LIMIT 1`, idOrName, idOrName)
+	row := s.db.QueryRow(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE id = ? OR name = ? LIMIT 1`, idOrName, idOrName)
 	ep, err := scanUpstreamRow(row.Scan)
 	if err != nil {
 		return ExternalEndpoint{}, false
@@ -304,15 +308,21 @@ func (s *SQLiteStore) SaveEndpoint(ep ExternalEndpoint) ExternalEndpoint {
 		}
 	}
 
+	if ep.Disabled {
+		ep.Status = "disabled"
+		ep.LastError = ""
+		ep.LastLatencyMS = 0
+	}
+
 	var existing ExternalEndpoint
 	found := false
 	if ep.ID != "" {
-		row := s.db.QueryRow(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE id = ?`, ep.ID)
+		row := s.db.QueryRow(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE id = ?`, ep.ID)
 		if ex, err := scanUpstreamRow(row.Scan); err == nil {
 			existing, found = ex, true
 		}
 	} else {
-		row := s.db.QueryRow(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE name = ? AND kind = ? LIMIT 1`, ep.Name, ep.Kind)
+		row := s.db.QueryRow(`SELECT id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at FROM upstreams WHERE name = ? AND kind = ? LIMIT 1`, ep.Name, ep.Kind)
 		if ex, err := scanUpstreamRow(row.Scan); err == nil {
 			existing, found = ex, true
 		}
@@ -346,10 +356,10 @@ func (s *SQLiteStore) SaveEndpoint(ep ExternalEndpoint) ExternalEndpoint {
 		labelsJSON, _ = json.Marshal(ep.Labels)
 	}
 	_, _ = s.db.Exec(
-		`INSERT OR REPLACE INTO upstreams (id, name, kind, protocol, base_url, api_key, models_json, health_check, labels_json, status, last_latency_ms, last_check_at, last_error, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT OR REPLACE INTO upstreams (id, name, kind, protocol, base_url, api_key, models_json, health_check, disabled, labels_json, status, last_latency_ms, last_check_at, last_error, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ep.ID, ep.Name, ep.Kind, ep.Protocol, ep.BaseURL, ep.APIKey, string(modelsJSON),
-		boolToInt(ep.HealthCheck), string(labelsJSON), ep.Status, ep.LastLatencyMS,
+		boolToInt(ep.HealthCheck), boolToInt(ep.Disabled), string(labelsJSON), ep.Status, ep.LastLatencyMS,
 		ep.LastCheckAt, ep.LastError, ep.CreatedAt,
 	)
 	return cloneEndpoint(ep)

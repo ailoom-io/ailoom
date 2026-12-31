@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-const Version = "0.2.6"
+const Version = "0.2.8"
 
 type ctxKeyType int
 
@@ -142,6 +142,7 @@ type Server struct {
 	alerts         *AlertManager
 	metrics        *MetricsCollector
 	reqLogs        RequestLogger
+	statsLoc       *time.Location
 	endpointClient *http.Client
 
 	sessMu        sync.RWMutex
@@ -170,10 +171,14 @@ func New(cfg *config.HubConfig) (*Server, error) {
 	// 程序化构造的配置（测试、内嵌使用）不经过 LoadHubConfig，这里补齐零值默认，
 	// 否则部署等待超时会变成「立即超时」，溢出阈值也会失效。
 	if cfg.DeploymentTimeoutSec <= 0 {
-		cfg.DeploymentTimeoutSec = 90
+		cfg.DeploymentTimeoutSec = 300
 	}
 	if cfg.CircuitBreakerSec <= 0 {
 		cfg.CircuitBreakerSec = 60
+	}
+	statsLoc, err := cfg.EffectiveLocation()
+	if err != nil {
+		return nil, err
 	}
 	creds, err := security.NewServerCredentials(cfg.TLS)
 	if err != nil {
@@ -205,6 +210,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 			_ = logger.Close()
 			return nil, err
 		}
+		sq.SetLocation(statsLoc)
 		store = sq
 		reqLogs = sq
 	case strings.TrimSpace(cfg.StateFile) != "":
@@ -214,13 +220,16 @@ func New(cfg *config.HubConfig) (*Server, error) {
 			return nil, err
 		}
 		store = st
-		reqLogs = NewRequestLogStore(accessLogPath, requestLogMaxEntries)
+		rl := NewRequestLogStore(accessLogPath, requestLogMaxEntries)
+		rl.SetLocation(statsLoc)
+		reqLogs = rl
 	default:
 		sq, err := NewSQLiteStore(":memory:", "", "", cfg.Upstreams)
 		if err != nil {
 			_ = logger.Close()
 			return nil, err
 		}
+		sq.SetLocation(statsLoc)
 		store = sq
 		reqLogs = sq
 	}
@@ -248,6 +257,7 @@ func New(cfg *config.HubConfig) (*Server, error) {
 		alerts:          alerts,
 		metrics:         NewMetricsCollector(registry, store, alerts, logger, cfg.EffectiveLatencySLAMs()),
 		reqLogs:         reqLogs,
+		statsLoc:        statsLoc,
 		endpointClient:  &http.Client{Timeout: 0}, // 流式转发由请求上下文控制超时
 		adminSessions:   make(map[string]adminSession),
 		mux:             mux,
@@ -473,9 +483,13 @@ func (s *Server) serveDataPathWithLog(w http.ResponseWriter, r *http.Request, ne
 				return
 			}
 			if isInferencePath(path) && s.reqLogs != nil {
-				nowUTC := time.Now().UTC()
+				loc := s.statsLoc
+				if loc == nil {
+					loc = time.Local
+				}
+				nowLoc := time.Now().In(loc)
 				if dynKey.DailyTokenLimit > 0 {
-					dayStart := nowUTC.Format("2006-01-02") + "T00:00:00Z"
+					dayStart := time.Date(nowLoc.Year(), nowLoc.Month(), nowLoc.Day(), 0, 0, 0, 0, loc).Format(time.RFC3339)
 					used := s.reqLogs.KeyTokenUsageSince(dynKey.ID, dayStart)
 					if used >= dynKey.DailyTokenLimit {
 						writeJSON(sr, http.StatusTooManyRequests, map[string]string{
@@ -485,7 +499,7 @@ func (s *Server) serveDataPathWithLog(w http.ResponseWriter, r *http.Request, ne
 					}
 				}
 				if dynKey.MonthlyTokenLimit > 0 {
-					monthStart := nowUTC.Format("2006-01") + "-01T00:00:00Z"
+					monthStart := time.Date(nowLoc.Year(), nowLoc.Month(), 1, 0, 0, 0, 0, loc).Format(time.RFC3339)
 					used := s.reqLogs.KeyTokenUsageSince(dynKey.ID, monthStart)
 					if used >= dynKey.MonthlyTokenLimit {
 						writeJSON(sr, http.StatusTooManyRequests, map[string]string{
@@ -805,6 +819,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	endpointsTotal := 0
 	endpointsOnline := 0
 	for _, ep := range allUpstreams {
+		if ep.Disabled {
+			if ep.Kind != UpstreamKindCloudAPI {
+				endpointsTotal++
+			}
+			continue
+		}
 		if ep.Kind == UpstreamKindCloudAPI {
 			cloudCount++
 			if !ep.HealthCheck || ep.Status == "online" {
@@ -818,12 +838,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			totalModels += len(ep.Models)
 		}
 	}
+	pubHTTP := strings.TrimRight(strings.TrimSpace(s.cfg.PublicHTTPURL), "/")
+	pubGRPC := strings.TrimSpace(s.cfg.PublicGRPCAddr)
+	displayGRPC := s.GRPCAddr()
+	if pubGRPC != "" {
+		displayGRPC = pubGRPC
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":                 Version,
+		"timezone":                formatLocationLabel(s.statsLoc, time.Now()),
 		"security_protocol":       s.creds.Info().SecurityProtocol,
 		"http_auth_enabled":       s.isAuthEnabled(),
-		"grpc_addr":               s.GRPCAddr(),
+		"grpc_addr":               displayGRPC,
 		"http_addr":               s.HTTPAddr(),
+		"public_http_url":         pubHTTP,
+		"public_grpc_addr":        pubGRPC,
 		"online_nodes":            len(nodes),
 		"available_models":        totalModels,
 		"registered_models":       len(s.store.ListModels()),
@@ -1010,6 +1039,9 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, ep := range s.store.ListAllUpstreams() {
+		if ep.Disabled {
+			continue
+		}
 		if ep.Kind == UpstreamKindCloudAPI {
 			if ep.HealthCheck && ep.Status != "online" {
 				continue

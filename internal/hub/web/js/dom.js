@@ -63,6 +63,71 @@ export function formatBytes(n) {
   return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+const TZ_STORAGE_KEY = "ailoom_tz_mode";
+
+export function getTimeZoneMode() {
+  try {
+    return localStorage.getItem(TZ_STORAGE_KEY) === "utc" ? "utc" : "local";
+  } catch (_) {
+    return "local";
+  }
+}
+
+export function setTimeZoneMode(mode) {
+  const normalized = mode === "utc" ? "utc" : "local";
+  try {
+    localStorage.setItem(TZ_STORAGE_KEY, normalized);
+  } catch (_) {}
+  return normalized;
+}
+
+export function getLocalOffsetLabel(date = new Date()) {
+  const offsetMin = -date.getTimezoneOffset();
+  if (offsetMin === 0) return "UTC";
+  const sign = offsetMin > 0 ? "+" : "-";
+  const abs = Math.abs(offsetMin);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return m === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(m).padStart(2, "0")}`;
+}
+
+export function getTimeZoneLabel() {
+  return getTimeZoneMode() === "utc" ? "UTC" : getLocalOffsetLabel();
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+// formatTimestamp 将后端返回的 UTC RFC3339 时间戳按当前展示模式（Local / UTC）统一格式化为 YYYY-MM-DD HH:mm:ss。
+export function formatTimestamp(raw) {
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    return String(raw).replace("T", " ").replace("Z", "");
+  }
+  if (getTimeZoneMode() === "utc") {
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+  }
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function updateTimeZoneUI() {
+  const mode = getTimeZoneMode();
+  const label = getTimeZoneLabel();
+  const btn = $("tz-toggle-btn");
+  if (btn) {
+    btn.textContent = mode === "utc" ? "TZ: UTC" : `TZ: Local (${label})`;
+    btn.title = mode === "utc"
+      ? "Displaying timestamps in UTC. Click to switch to browser local timezone."
+      : `Displaying timestamps in browser local timezone (${label}). Click to switch to UTC.`;
+  }
+  const reqHeader = $("reqlog-time-header");
+  if (reqHeader) {
+    reqHeader.textContent = `Time (${label})`;
+  }
+}
+
 // copyToClipboard 兼容 HTTPS/localhost（Clipboard API）以及局域网 HTTP（textarea 回退），并提供按钮反馈。
 export async function copyToClipboard(text, btn) {
   if (!text) return false;

@@ -123,6 +123,7 @@ body {
 
 .topbar h2 { margin: 0; font-size: 16px; }
 .topbar-right { display: flex; align-items: center; gap: 10px; }
+.tz-toggle-btn { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; letter-spacing: 0.02em; }
 
 .content {
   padding: 20px 24px 36px;
@@ -655,7 +656,8 @@ input, select, textarea {
 }
 
 .dialog-card-wide {
-  width: 680px;
+  width: min(70vw, 1120px);
+  min-width: min(680px, 94vw);
 }
 
 .svc-targets-head {
@@ -1033,3 +1035,156 @@ input, select, textarea {
 .toast-item.toast-success { border-left-color: #10b981; }
 .toast-item.toast-error { border-left-color: #ef4444; }
 .toast-item.toast-out { opacity: 0; transform: translateY(6px); }
+
+/* Topbar User Chip */
+.user-chip {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--panel-elev);
+  border: 1px solid var(--border);
+}
+
+/* Sleek Single-Row Gateway Bar */
+.gateway-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.gateway-bar-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gateway-bar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-right: 4px;
+}
+
+.gateway-url {
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gateway-bar-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gateway-stat {
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.gateway-stat:hover {
+  background: var(--panel-elev);
+  color: var(--text);
+}
+
+.gateway-stat strong {
+  color: var(--text);
+  margin-left: 4px;
+}
+
+.gateway-stat-sep {
+  opacity: 0.4;
+}
+
+/* Compute Nodes Compact Table & Detail Modal */
+.dialog-backdrop-top {
+  z-index: 1200;
+}
+
+.node-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.node-link-btn:hover {
+  color: #60a5fa;
+  text-decoration: underline;
+}
+
+.mini-gpu-cell {
+  min-width: 180px;
+  max-width: 300px;
+}
+
+.mini-gpu-cell .progress-track {
+  margin-top: 4px;
+  height: 5px;
+}
+
+.node-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.model-tags-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 112px;
+  overflow-y: auto;
+  margin-top: 6px;
+  padding: 6px;
+  background: #0d1320;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.model-tag-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  color: #cbd5e1;
+}
+
+.node-detail-output-wrap {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.node-detail-output-wrap .terminal {
+  white-space: pre;
+  overflow-x: auto;
+  min-height: 180px;
+  max-height: 320px;
+}
+
+.cell-truncate {
+  max-width: 300px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

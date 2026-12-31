@@ -1,4 +1,4 @@
-import { $, badge, copyToClipboard, showToast, bindInlineConfirm } from "./dom.js";
+import { $, badge, copyToClipboard, showToast, bindInlineConfirm, formatTimestamp } from "./dom.js";
 import { apiFetch } from "./api.js";
 import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 
@@ -6,44 +6,70 @@ import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 const sessionKeySecrets = new Map();
 
 export function renderServices(services) {
-  const box = $("services-list");
-  if (!box) return;
-  box.innerHTML = "";
-  if (!services.length) {
-    box.innerHTML = '<div class="empty-state">No unified services yet. Click "+ New Service" to map one unified name across nodes, deployments, or upstreams.</div>';
+  const tbody = $("services-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  const q = ($("svc-search-input")?.value || "").trim().toLowerCase();
+  const filtered = (services || []).filter((svc) => {
+    if (!q) return true;
+    const targets = (svc.targets || []).map((t) => `${t.type}:${t.target_id} ${t.target_model}`).join(" ");
+    return [svc.name, svc.description, targets].join(" ").toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="4" class="empty-state">${services.length ? "No services match your search." : 'No unified services yet. Click "+ New Service" to map one unified name across nodes, deployments, or upstreams.'}</td></tr>`;
     if ($("services-pager")) $("services-pager").innerHTML = "";
     return;
   }
-  slicePage("services", services, "services-pager", () => renderServices(state.services)).forEach((svc) => {
-    const row = document.createElement("div");
-    row.className = "item-row";
-    const left = document.createElement("div");
-    const titleRow = document.createElement("div");
-    titleRow.className = "badge-row";
+
+  slicePage("services", filtered, "services-pager", () => renderServices(state.services), 12).forEach((svc) => {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
     const title = document.createElement("strong");
     title.textContent = svc.name;
-    titleRow.appendChild(title);
+    tdName.appendChild(title);
+    if (svc.description) {
+      const desc = document.createElement("div");
+      desc.className = "item-meta cell-truncate";
+      desc.textContent = svc.description;
+      desc.title = svc.description;
+      tdName.appendChild(desc);
+    }
+    tr.appendChild(tdName);
+
+    const tdHealth = document.createElement("td");
+    const hRow = document.createElement("div");
+    hRow.className = "badge-row";
     const h = svc.health || (svc.enabled ? "healthy" : "disabled");
     const hCls =
       h === "healthy" ? "badge-green" : h === "degraded" ? "badge-amber" : h === "unavailable" ? "badge-red" : "badge-neutral";
-    titleRow.appendChild(badge(h, hCls));
+    hRow.appendChild(badge(h, hCls));
     const avail = typeof svc.available_targets === "number" ? svc.available_targets : (svc.targets || []).length;
     const total = typeof svc.total_targets === "number" ? svc.total_targets : (svc.targets || []).length;
-    titleRow.appendChild(badge(`${avail}/${total} targets ready`, "badge-blue"));
+    hRow.appendChild(badge(`${avail}/${total} ready`, "badge-blue"));
+    if (svc.enabled && svc.disabled_targets > 0) {
+      hRow.appendChild(badge(`${svc.disabled_targets} upstream disabled`, "badge-neutral"));
+    }
+    tdHealth.appendChild(hRow);
+    tr.appendChild(tdHealth);
 
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    const routes = (svc.targets || [])
-      .map((t) => `[P${t.priority}/W${t.weight}] ${t.type}:${t.target_id || "auto"}${t.target_model ? " → " + t.target_model : ""}`)
-      .join(" | ");
-    meta.textContent = (svc.description ? svc.description + " · " : "") + routes;
-    left.appendChild(titleRow);
-    left.appendChild(meta);
+    const tdRoutes = document.createElement("td");
+    tdRoutes.className = "cell-truncate";
+    const targetList = (svc.targets || []).map(
+      (t) => `[P${t.priority}/W${t.weight}] ${t.type}:${t.target_id || "auto"}${t.target_model ? " → " + t.target_model : ""}`,
+    );
+    tdRoutes.textContent =
+      targetList.slice(0, 2).join(" | ") + (targetList.length > 2 ? ` (+${targetList.length - 2} more)` : "") || "--";
+    tdRoutes.title = targetList.join("\n");
+    tr.appendChild(tdRoutes);
 
+    const tdOps = document.createElement("td");
     const actions = document.createElement("div");
     actions.className = "action-row";
+    actions.style.justifyContent = "flex-end";
     const testBtn = document.createElement("button");
-    testBtn.className = "btn btn-secondary";
+    testBtn.className = "btn btn-secondary btn-xs";
     testBtn.textContent = "Test";
     testBtn.addEventListener("click", () => {
       const sel = $("model-select");
@@ -61,14 +87,34 @@ export function renderServices(services) {
     });
     actions.appendChild(testBtn);
 
+    const toggleBtn = document.createElement("button");
+    toggleBtn.className = "btn btn-secondary btn-xs";
+    toggleBtn.textContent = svc.enabled ? "Disable" : "Enable";
+    toggleBtn.addEventListener("click", async () => {
+      const nextEnabled = !svc.enabled;
+      const res = await apiFetch("/api/v1/services", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: svc.id, enabled: nextEnabled }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Failed to update service", "error");
+        return;
+      }
+      showToast(`${nextEnabled ? "Enabled" : "Disabled"} service "${svc.name}"`, "success");
+      triggerRefresh();
+    });
+    actions.appendChild(toggleBtn);
+
     const editBtn = document.createElement("button");
-    editBtn.className = "btn btn-secondary";
+    editBtn.className = "btn btn-secondary btn-xs";
     editBtn.textContent = "Edit";
     editBtn.addEventListener("click", () => openSvcModal(svc));
     actions.appendChild(editBtn);
 
     const del = document.createElement("button");
-    del.className = "btn btn-danger";
+    del.className = "btn btn-danger btn-xs";
     del.textContent = "Delete";
     bindInlineConfirm(del, async () => {
       await apiFetch(`/api/v1/services?id=${encodeURIComponent(svc.id)}`, { method: "DELETE" });
@@ -76,68 +122,151 @@ export function renderServices(services) {
       triggerRefresh();
     });
     actions.appendChild(del);
-
-    row.appendChild(left);
-    row.appendChild(actions);
-    box.appendChild(row);
+    tdOps.appendChild(actions);
+    tr.appendChild(tdOps);
+    tbody.appendChild(tr);
   });
 }
 
 export function renderUnifiedUpstreams(items) {
-  const box = $("upstreams-list");
-  if (!box) return;
-  box.innerHTML = "";
+  const tbody = $("upstreams-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
   const list = items || [];
-  if (!list.length) {
-    box.innerHTML = '<div class="empty-state">No external upstreams configured. Click "+ Add Upstream" to add a Cloud API or Self-Hosted endpoint.</div>';
+
+  const q = ($("up-search-input")?.value || "").trim().toLowerCase();
+  const kindF = ($("up-kind-filter")?.value || "").trim().toLowerCase();
+  const filtered = list.filter((item) => {
+    if (kindF && (item.kind || "self_hosted").toLowerCase() !== kindF) return false;
+    if (!q) return true;
+    return [item.name, item.base_url, item.kind, ...(item.models || [])].join(" ").toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${list.length ? "No upstreams match your filter." : 'No external upstreams configured. Click "+ Add Upstream" to add a Cloud API or Self-Hosted endpoint.'}</td></tr>`;
     if ($("upstreams-pager")) $("upstreams-pager").innerHTML = "";
     return;
   }
-  slicePage("upstreams", list, "upstreams-pager", () => renderUnifiedUpstreams(state.upstreams)).forEach((item) => {
+
+  slicePage("upstreams", filtered, "upstreams-pager", () => renderUnifiedUpstreams(state.upstreams), 12).forEach((item) => {
     const isCloud = item.kind === "cloud_api";
-    const row = document.createElement("div");
-    row.className = "item-row";
-    const left = document.createElement("div");
-    const titleRow = document.createElement("div");
-    titleRow.className = "badge-row";
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    const nRow = document.createElement("div");
+    nRow.className = "badge-row";
     const title = document.createElement("strong");
     title.textContent = item.name;
-    titleRow.appendChild(title);
-    titleRow.appendChild(badge(isCloud ? "Cloud API" : "Self-Hosted", isCloud ? "badge-blue" : "badge-neutral"));
+    nRow.appendChild(title);
+    nRow.appendChild(badge(isCloud ? "Cloud API" : "Self-Hosted", isCloud ? "badge-blue" : "badge-neutral"));
+    tdName.appendChild(nRow);
+    tr.appendChild(tdName);
 
-    if (!isCloud || item.health_check) {
+    const tdStatus = document.createElement("td");
+    const sRow = document.createElement("div");
+    sRow.className = "badge-row";
+    if (item.disabled) {
+      sRow.appendChild(badge("disabled", "badge-neutral"));
+    } else if (!isCloud || item.health_check) {
       const statusCls = item.status === "online" ? "badge-green" : item.status === "offline" ? "badge-red" : "badge-amber";
-      titleRow.appendChild(badge(item.status || "unknown", statusCls));
+      sRow.appendChild(badge(item.status || "unknown", statusCls));
       if (typeof item.last_latency_ms === "number" && item.last_latency_ms > 0) {
-        titleRow.appendChild(badge(item.last_latency_ms + "ms", "badge-neutral"));
+        sRow.appendChild(badge(item.last_latency_ms + "ms", "badge-neutral"));
       }
+    } else {
+      sRow.appendChild(badge("active", "badge-green"));
     }
-
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    const defaultLabel = isCloud ? "(none)" : "(any)";
-    meta.textContent =
-      `${item.base_url} · models: ${(item.models || []).join(", ") || defaultLabel}` +
-      (item.last_check_at ? ` · checked ${item.last_check_at}` : "");
-    left.appendChild(titleRow);
-    left.appendChild(meta);
-    if (item.last_error) {
+    tdStatus.appendChild(sRow);
+    if (item.disabled) {
+      const paused = document.createElement("div");
+      paused.className = "item-meta";
+      paused.textContent = "health check paused · excluded from routing";
+      tdStatus.appendChild(paused);
+    } else if (item.last_error) {
       const err = document.createElement("div");
-      err.className = "item-meta";
-      err.textContent = "error: " + item.last_error;
-      left.appendChild(err);
+      err.className = "item-meta cell-truncate";
+      err.textContent = item.last_error;
+      err.title = item.last_error;
+      tdStatus.appendChild(err);
     }
+    tr.appendChild(tdStatus);
 
+    const tdURL = document.createElement("td");
+    tdURL.className = "cell-truncate";
+    const urlCode = document.createElement("code");
+    urlCode.textContent = item.base_url;
+    tdURL.appendChild(urlCode);
+    tdURL.title = item.base_url;
+    tr.appendChild(tdURL);
+
+    const tdModels = document.createElement("td");
+    const mdls = item.models || [];
+    if (!mdls.length) {
+      tdModels.innerHTML = `<span class="hint">${isCloud ? "(none)" : "(any)"}</span>`;
+    } else {
+      const prev = mdls.slice(0, 2).join(", ") + (mdls.length > 2 ? ` +${mdls.length - 2}` : "");
+      tdModels.textContent = prev;
+      tdModels.title = mdls.join(", ");
+    }
+    tr.appendChild(tdModels);
+
+    const tdOps = document.createElement("td");
     const actions = document.createElement("div");
     actions.className = "action-row";
+    actions.style.justifyContent = "flex-end";
+
+    const referencingSvcs = (state.services || [])
+      .filter((svc) =>
+        (svc.targets || []).some(
+          (t) => (t.type === "upstream" || t.type === "endpoint") && (t.target_id === item.id || t.target_id === item.name),
+        ),
+      )
+      .map((svc) => svc.name);
+
+    const toggleUp = async () => {
+      const nextEnabled = Boolean(item.disabled);
+      const res = await apiFetch("/api/v1/upstreams", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: item.id, name: item.name, enabled: nextEnabled }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "Failed to update upstream", "error");
+        return;
+      }
+      const affected = data.affected_services || [];
+      if (!nextEnabled && affected.length) {
+        showToast(`Disabled "${item.name}" (removed from routing: ${affected.join(", ")})`, "info");
+      } else {
+        showToast(`${nextEnabled ? "Enabled" : "Disabled"} upstream "${item.name}"`, "success");
+      }
+      triggerRefresh();
+    };
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.className = "btn btn-secondary btn-xs";
+    toggleBtn.textContent = item.disabled ? "Enable" : "Disable";
+    if (!item.disabled && referencingSvcs.length > 0) {
+      toggleBtn.title = `Referenced by service(s): ${referencingSvcs.join(", ")}`;
+      toggleBtn.addEventListener("click", () => {
+        if (toggleBtn.dataset.confirmArmed !== "1") {
+          showToast(`Referenced by ${referencingSvcs.join(", ")} — click again to disable & exclude from routing`, "info");
+        }
+      });
+      bindInlineConfirm(toggleBtn, toggleUp, "Disable?");
+    } else {
+      toggleBtn.addEventListener("click", toggleUp);
+    }
+    actions.appendChild(toggleBtn);
+
     const editBtn = document.createElement("button");
-    editBtn.className = "btn btn-secondary";
+    editBtn.className = "btn btn-secondary btn-xs";
     editBtn.textContent = "Edit";
     editBtn.addEventListener("click", () => openUpModal(item));
     actions.appendChild(editBtn);
 
     const del = document.createElement("button");
-    del.className = "btn btn-danger";
+    del.className = "btn btn-danger btn-xs";
     del.textContent = "Delete";
     bindInlineConfirm(del, async () => {
       const key = item.id ? `id=${encodeURIComponent(item.id)}` : `name=${encodeURIComponent(item.name)}`;
@@ -146,58 +275,92 @@ export function renderUnifiedUpstreams(items) {
       triggerRefresh();
     });
     actions.appendChild(del);
-
-    row.appendChild(left);
-    row.appendChild(actions);
-    box.appendChild(row);
+    tdOps.appendChild(actions);
+    tr.appendChild(tdOps);
+    tbody.appendChild(tr);
   });
 }
 
 export function renderAPIKeys(keys) {
-  const box = $("keys-list");
-  box.innerHTML = "";
-  if (!keys.length) {
-    box.innerHTML = '<div class="empty-state">No dynamically issued API keys yet.</div>';
+  const tbody = $("keys-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  const q = ($("key-search-input")?.value || "").trim().toLowerCase();
+  const filtered = (keys || []).filter((k) => {
+    if (!q) return true;
+    return [k.name, k.id, k.key_prefix, k.key_last4, ...(k.allowed_services || [])].join(" ").toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${keys.length ? "No API keys match your search." : "No dynamically issued API keys yet."}</td></tr>`;
     if ($("keys-pager")) $("keys-pager").innerHTML = "";
     return;
   }
-  slicePage("keys", keys, "keys-pager", () => renderAPIKeys(state.keys)).forEach((k) => {
-    const row = document.createElement("div");
-    row.className = "item-row";
-    const left = document.createElement("div");
-    const titleRow = document.createElement("div");
-    titleRow.className = "badge-row";
-    const title = document.createElement("strong");
-    title.textContent = k.name;
-    titleRow.appendChild(title);
-    titleRow.appendChild(badge(`QPS: ${k.qps_limit}`, "badge-neutral"));
-    const hasScope = k.allowed_services && k.allowed_services.length > 0;
-    titleRow.appendChild(
-      badge(hasScope ? "scope: " + k.allowed_services.join(", ") : "scope: all", hasScope ? "badge-blue" : "badge-green"),
-    );
 
+  slicePage("keys", filtered, "keys-pager", () => renderAPIKeys(state.keys), 12).forEach((k) => {
+    const tr = document.createElement("tr");
+
+    // 1. Key name & masked secret
+    const tdKey = document.createElement("td");
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = k.name;
+    const codeRow = document.createElement("div");
+    codeRow.className = "inline-copy-row";
+    codeRow.style.marginTop = "3px";
     const code = document.createElement("code");
     code.textContent = `${k.key_prefix}…${k.key_last4}`;
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
+    codeRow.appendChild(code);
+    const cachedSecret = sessionKeySecrets.get(k.id);
+    if (cachedSecret) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-ghost btn-xs";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", () => copyToClipboard(cachedSecret, copyBtn));
+      codeRow.appendChild(copyBtn);
+    }
+    tdKey.appendChild(nameEl);
+    tdKey.appendChild(codeRow);
+    tr.appendChild(tdKey);
+
+    // 2. Scope & QPS
+    const tdScope = document.createElement("td");
+    const sRow = document.createElement("div");
+    sRow.className = "badge-row";
+    sRow.appendChild(badge(`${k.qps_limit} QPS`, "badge-neutral"));
+    const hasScope = k.allowed_services && k.allowed_services.length > 0;
+    const scopeLabel = hasScope
+      ? k.allowed_services.slice(0, 2).join(", ") + (k.allowed_services.length > 2 ? ` +${k.allowed_services.length - 2}` : "")
+      : "all";
+    const sb = badge(scopeLabel, hasScope ? "badge-blue" : "badge-green");
+    if (hasScope) sb.title = k.allowed_services.join(", ");
+    sRow.appendChild(sb);
+    tdScope.appendChild(sRow);
+    tr.appendChild(tdScope);
+
+    // 3. Usage summary
+    const tdUsage = document.createElement("td");
     const reqs = k.request_count || 0;
     const errs = k.error_count || 0;
     const toks = k.total_tokens || 0;
-    const lastUsed = k.last_used_at ? k.last_used_at.replace("T", " ") : "never";
-    meta.textContent = `id=${k.id} · requests=${reqs} · errors=${errs} · tokens=${formatNum(toks)} · last_used=${lastUsed} · created ${k.created_at}`;
-    left.appendChild(titleRow);
-    left.appendChild(code);
-    left.appendChild(meta);
+    const lastUsed = k.last_used_at ? formatTimestamp(k.last_used_at) : "never";
+    tdUsage.innerHTML = `<div>${formatNum(reqs)} req · ${formatNum(toks)} tok${errs > 0 ? ` · ${errs} err` : ""}</div><div class="item-meta">last: ${lastUsed}</div>`;
+    tr.appendChild(tdUsage);
 
-    if ((k.daily_token_limit || 0) > 0 || (k.monthly_token_limit || 0) > 0) {
-      const qWrap = document.createElement("div");
-      qWrap.className = "quota-bars";
-      const addBar = (label, used, limit) => {
+    // 4. Quota
+    const tdQuota = document.createElement("td");
+    const dLim = k.daily_token_limit || 0;
+    const mLim = k.monthly_token_limit || 0;
+    if (dLim <= 0 && mLim <= 0) {
+      tdQuota.innerHTML = '<span class="hint">Unlimited</span>';
+    } else {
+      const addMiniBar = (label, used, limit) => {
         if (!limit || limit <= 0) return;
         const pct = Math.min(100, Math.round((used / limit) * 100));
         const item = document.createElement("div");
         item.className = "quota-bar-item";
-        item.textContent = `${label}: ${formatNum(used)} / ${formatNum(limit)} (${pct}%)`;
+        item.style.minWidth = "130px";
+        item.textContent = `${label}: ${formatNum(used)}/${formatNum(limit)} (${pct}%)`;
         const track = document.createElement("div");
         track.className = "progress-track";
         const fill = document.createElement("div");
@@ -205,40 +368,35 @@ export function renderAPIKeys(keys) {
         fill.style.width = pct + "%";
         track.appendChild(fill);
         item.appendChild(track);
-        qWrap.appendChild(item);
+        tdQuota.appendChild(item);
       };
-      addBar("Daily", k.daily_tokens || 0, k.daily_token_limit || 0);
-      addBar("Monthly", k.monthly_tokens || 0, k.monthly_token_limit || 0);
-      left.appendChild(qWrap);
+      addMiniBar("Day", k.daily_tokens || 0, dLim);
+      addMiniBar("Month", k.monthly_tokens || 0, mLim);
     }
+    tr.appendChild(tdQuota);
 
+    // 5. Operations
+    const tdOps = document.createElement("td");
     const right = document.createElement("div");
     right.className = "action-row";
-    const cachedSecret = sessionKeySecrets.get(k.id);
-    if (cachedSecret) {
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "btn btn-secondary";
-      copyBtn.textContent = "Copy";
-      copyBtn.addEventListener("click", () => copyToClipboard(cachedSecret, copyBtn));
-      right.appendChild(copyBtn);
-    }
+    right.style.justifyContent = "flex-end";
+
     const statsBtn = document.createElement("button");
     statsBtn.type = "button";
-    statsBtn.className = "btn btn-secondary";
+    statsBtn.className = "btn btn-secondary btn-xs";
     statsBtn.textContent = "Stats";
     statsBtn.addEventListener("click", () => openKeyStatsModal(k));
     right.appendChild(statsBtn);
 
     const quotaBtn = document.createElement("button");
     quotaBtn.type = "button";
-    quotaBtn.className = "btn btn-secondary";
+    quotaBtn.className = "btn btn-secondary btn-xs";
     quotaBtn.textContent = "Quota";
     quotaBtn.addEventListener("click", () => openQuotaModal(k));
     right.appendChild(quotaBtn);
 
     const delBtn = document.createElement("button");
-    delBtn.className = "btn btn-danger";
+    delBtn.className = "btn btn-danger btn-xs";
     delBtn.textContent = "Revoke";
     bindInlineConfirm(delBtn, async () => {
       await apiFetch(`/api/v1/keys?id=${encodeURIComponent(k.id)}`, { method: "DELETE" });
@@ -247,17 +405,19 @@ export function renderAPIKeys(keys) {
       triggerRefresh();
     });
     right.appendChild(delBtn);
-    row.appendChild(left);
-    row.appendChild(right);
-    box.appendChild(row);
+
+    tdOps.appendChild(right);
+    tr.appendChild(tdOps);
+    tbody.appendChild(tr);
   });
 }
 
 export function renderCurlSnippet(models) {
   const key = "<YOUR_API_KEY>";
   const model = models.length ? models[0].id : "qwen2.5:14b";
+  const baseOrigin = state.publicHTTPURL || window.location.origin;
   $("curl-snippet").textContent =
-    `curl -N -X POST ${window.location.origin}/v1/chat/completions \\\n` +
+    `curl -N -X POST ${baseOrigin}/v1/chat/completions \\\n` +
     `  -H "Authorization: Bearer ${key}" \\\n` +
     `  -H "Content-Type: application/json" \\\n` +
     `  -d '{"model":"${model}","stream":true,"messages":[{"role":"user","content":"Hello AILoom"}]}'`;
@@ -377,6 +537,7 @@ function appendServiceTargetRow(init = {}) {
 function openSvcModal(existing) {
   $("svc-modal-err").textContent = "";
   state.editingServiceID = existing ? existing.id || "" : "";
+  state.editingServiceEnabled = existing ? Boolean(existing.enabled) : true;
   $("service-modal").querySelector("h3").textContent = existing ? "Edit Unified Service" : "Create Unified Service";
   $("svc-name").value = existing ? existing.name || "" : "";
   $("svc-desc").value = existing ? existing.description || "" : "";
@@ -458,6 +619,19 @@ function closeUpModal() {
 }
 
 export function initServicesUpstreamsKeysEvents() {
+  if ($("svc-search-input")) {
+    $("svc-search-input").addEventListener("input", () => renderServices(state.services));
+  }
+  if ($("up-search-input")) {
+    $("up-search-input").addEventListener("input", () => renderUnifiedUpstreams(state.upstreams));
+  }
+  if ($("up-kind-filter")) {
+    $("up-kind-filter").addEventListener("change", () => renderUnifiedUpstreams(state.upstreams));
+  }
+  if ($("key-search-input")) {
+    $("key-search-input").addEventListener("input", () => renderAPIKeys(state.keys));
+  }
+
   $("open-svc-modal-btn").addEventListener("click", () => openSvcModal(null));
   $("close-svc-modal-btn").addEventListener("click", closeSvcModal);
   $("cancel-svc-modal-btn").addEventListener("click", closeSvcModal);
@@ -490,7 +664,7 @@ export function initServicesUpstreamsKeysEvents() {
         id: state.editingServiceID,
         name,
         description: $("svc-desc").value.trim(),
-        enabled: true,
+        enabled: state.editingServiceID ? Boolean(state.editingServiceEnabled) : true,
         targets,
       }),
     });
@@ -856,6 +1030,12 @@ function renderUsageAnalytics(report) {
   const svcsEl = $("usage-services-list");
   summaryEl.innerHTML = "";
   svcsEl.innerHTML = "";
+  const hintEl = $("usage-chart-hint");
+  if (hintEl) {
+    hintEl.textContent = report.timezone
+      ? `Inference volume & token consumption · Hub TZ: ${report.timezone}`
+      : "Inference volume & token consumption";
+  }
 
   const errRate = report.total_requests > 0 ? ((report.total_errors / report.total_requests) * 100).toFixed(1) : "0.0";
   [

@@ -37,8 +37,29 @@ type SQLiteStore struct {
 	closeOnce sync.Once
 
 	quotaMu    sync.RWMutex
+	statsLoc   *time.Location   // 统计与配额切分时区（默认 time.Local，即 Hub 服务器时区）
 	dayUsage   map[string]int64 // "YYYY-MM-DD\x00keyID" -> total_tokens
 	monthUsage map[string]int64 // "YYYY-MM\x00keyID" -> total_tokens
+}
+
+// SetLocation 设置统计归日与配额切分使用的时区（nil 回退到 time.Local），并刷新内存配额缓存。
+func (s *SQLiteStore) SetLocation(loc *time.Location) {
+	s.quotaMu.Lock()
+	s.statsLoc = loc
+	s.dayUsage = make(map[string]int64)
+	s.monthUsage = make(map[string]int64)
+	s.quotaMu.Unlock()
+	s.preloadQuotaCache()
+}
+
+func (s *SQLiteStore) location() *time.Location {
+	s.quotaMu.RLock()
+	loc := s.statsLoc
+	s.quotaMu.RUnlock()
+	if loc != nil {
+		return loc
+	}
+	return time.Local
 }
 
 var (
@@ -118,6 +139,7 @@ CREATE TABLE IF NOT EXISTS upstreams (
 	api_key TEXT NOT NULL DEFAULT '',
 	models_json TEXT NOT NULL DEFAULT '[]',
 	health_check INTEGER NOT NULL DEFAULT 0,
+	disabled INTEGER NOT NULL DEFAULT 0,
 	labels_json TEXT NOT NULL DEFAULT '{}',
 	status TEXT NOT NULL DEFAULT 'online',
 	last_latency_ms INTEGER NOT NULL DEFAULT 0,
@@ -258,6 +280,7 @@ func NewSQLiteStore(dbPath, legacyStatePath, legacyAccessLogPath string, initial
 	// 无损增量列迁移：兼容已存在的旧版 data/ailoom.db。
 	st.ensureColumn("api_keys", "daily_token_limit", "INTEGER NOT NULL DEFAULT 0")
 	st.ensureColumn("api_keys", "monthly_token_limit", "INTEGER NOT NULL DEFAULT 0")
+	st.ensureColumn("upstreams", "disabled", "INTEGER NOT NULL DEFAULT 0")
 
 	// 首次初始化为空库时，自动无损导入旧版 hub-state.json 与 access.jsonl
 	if st.isCoreEmpty() && strings.TrimSpace(legacyStatePath) != "" {
@@ -295,21 +318,76 @@ func NewSQLiteStore(dbPath, legacyStatePath, legacyAccessLogPath string, initial
 }
 
 func (s *SQLiteStore) backfillUsageDaily() {
-	_, _ = s.db.Exec(`
-		INSERT OR IGNORE INTO usage_daily (day, key_id, key_name, service, requests, errors, prompt_tokens, completion_tokens, total_tokens)
-		SELECT substr(timestamp, 1, 10) AS day,
-		       caller_id AS key_id,
-		       MAX(caller_name) AS key_name,
-		       CASE WHEN service != '' THEN service WHEN model != '' THEN model ELSE '(unknown)' END AS svc,
-		       COUNT(*) AS reqs,
-		       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errs,
-		       COALESCE(SUM(prompt_tokens), 0) AS ptok,
-		       COALESCE(SUM(completion_tokens), 0) AS ctok,
-		       COALESCE(SUM(total_tokens), 0) AS ttok
+	loc := s.location()
+	rows, err := s.db.Query(`
+		SELECT timestamp, caller_id, caller_name, service, model, status, prompt_tokens, completion_tokens, total_tokens
 		FROM request_logs
 		WHERE path IN ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/rerank')
-		GROUP BY day, key_id, svc
 	`)
+	if err != nil {
+		return
+	}
+	type aggKey struct{ day, keyID, svc string }
+	type aggVal struct {
+		keyName                                     string
+		reqs, errs, promptToks, compToks, totalToks int64
+	}
+	aggs := make(map[aggKey]*aggVal)
+	for rows.Next() {
+		var ts, kid, kname, svc, model string
+		var status int
+		var ptok, ctok, ttok int64
+		if rows.Scan(&ts, &kid, &kname, &svc, &model, &status, &ptok, &ctok, &ttok) != nil {
+			continue
+		}
+		day, _ := timestampDayMonth(ts, loc)
+		if day == "" {
+			continue
+		}
+		if svc == "" {
+			svc = model
+		}
+		if svc == "" {
+			svc = "(unknown)"
+		}
+		k := aggKey{day: day, keyID: kid, svc: svc}
+		v, ok := aggs[k]
+		if !ok {
+			v = &aggVal{}
+			aggs[k] = v
+		}
+		if kname != "" {
+			v.keyName = kname
+		}
+		v.reqs++
+		if status >= 400 {
+			v.errs++
+		}
+		v.promptToks += ptok
+		v.compToks += ctok
+		v.totalToks += ttok
+	}
+	_ = rows.Close()
+	if len(aggs) == 0 {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	stmt, err := tx.Prepare(`
+		INSERT OR IGNORE INTO usage_daily (day, key_id, key_name, service, requests, errors, prompt_tokens, completion_tokens, total_tokens)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	for k, v := range aggs {
+		_, _ = stmt.Exec(k.day, k.keyID, v.keyName, k.svc, v.reqs, v.errs, v.promptToks, v.compToks, v.totalToks)
+	}
+	_ = stmt.Close()
+	_ = tx.Commit()
 }
 
 func (s *SQLiteStore) Close() error {
@@ -327,7 +405,7 @@ func (s *SQLiteStore) Close() error {
 }
 
 func (s *SQLiteStore) preloadQuotaCache() {
-	now := time.Now().UTC()
+	now := time.Now().In(s.location())
 	today := now.Format("2006-01-02")
 	month := now.Format("2006-01")
 	monthStart := month + "-01"
@@ -979,13 +1057,13 @@ func (s *SQLiteStore) Record(e RequestLogEntry) {
 		e.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
 	// 同步更新内存配额缓存（微秒级无盘 I/O），保证高并发下的日/月额度拦截即时准确。
-	if isInferencePath(e.Path) && e.CallerID != "" && e.TotalTokens > 0 && len(e.Timestamp) >= 10 {
-		day := e.Timestamp[:10]
-		month := e.Timestamp[:7]
-		s.quotaMu.Lock()
-		s.dayUsage[day+"\x00"+e.CallerID] += e.TotalTokens
-		s.monthUsage[month+"\x00"+e.CallerID] += e.TotalTokens
-		s.quotaMu.Unlock()
+	if isInferencePath(e.Path) && e.CallerID != "" && e.TotalTokens > 0 {
+		if day, month := timestampDayMonth(e.Timestamp, s.location()); day != "" {
+			s.quotaMu.Lock()
+			s.dayUsage[day+"\x00"+e.CallerID] += e.TotalTokens
+			s.monthUsage[month+"\x00"+e.CallerID] += e.TotalTokens
+			s.quotaMu.Unlock()
+		}
 	}
 	if s.logCh == nil {
 		s.writeLogBatch([]RequestLogEntry{e})
@@ -1102,8 +1180,11 @@ func (s *SQLiteStore) writeLogBatch(batch []RequestLogEntry) {
 			e.CallerType, e.CallerName, e.CallerID, e.Model, e.Service, e.Target,
 			boolToInt(e.Stream), e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.Error,
 		)
-		if isInferencePath(e.Path) && len(e.Timestamp) >= 10 {
-			day := e.Timestamp[:10]
+		if isInferencePath(e.Path) {
+			day, _ := timestampDayMonth(e.Timestamp, s.location())
+			if day == "" {
+				continue
+			}
 			svc := e.Service
 			if svc == "" {
 				svc = e.Model
@@ -1220,11 +1301,12 @@ func (s *SQLiteStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
 	if keyID == "" {
 		return 0
 	}
-	sinceDay := sinceRFC3339
-	if len(sinceDay) >= 10 {
-		sinceDay = sinceDay[:10]
+	loc := s.location()
+	sinceDay, _ := timestampDayMonth(sinceRFC3339, loc)
+	if sinceDay == "" {
+		sinceDay = sinceRFC3339
 	}
-	now := time.Now().UTC()
+	now := time.Now().In(loc)
 	today := now.Format("2006-01-02")
 	month := now.Format("2006-01")
 	monthStart := month + "-01"
@@ -1256,7 +1338,8 @@ func (s *SQLiteStore) UsageSummary(days int, keyID string) UsageReport {
 	s.Flush()
 	days = normalizeUsageDays(days)
 	keyID = strings.TrimSpace(keyID)
-	now := time.Now().UTC()
+	loc := s.location()
+	now := time.Now().In(loc)
 	sinceDate := now.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 	todayDay := now.Format("2006-01-02")
 	monthStartDay := now.Format("2006-01") + "-01"
@@ -1350,5 +1433,7 @@ func (s *SQLiteStore) UsageSummary(days int, keyID string) UsageReport {
 		_ = rows.Close()
 	}
 
-	return buildUsageReport(days, totalReqs, totalErrs, totalToks, dailyMap, keyMap, svcMap)
+	report := buildUsageReport(days, totalReqs, totalErrs, totalToks, dailyMap, keyMap, svcMap)
+	report.Timezone = formatLocationLabel(loc, now)
+	return report
 }

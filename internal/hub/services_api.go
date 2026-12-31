@@ -16,6 +16,20 @@ type serviceWithHealth struct {
 	Health           string `json:"health"` // healthy | degraded | unavailable | disabled
 	AvailableTargets int    `json:"available_targets"`
 	TotalTargets     int    `json:"total_targets"`
+	DisabledTargets  int    `json:"disabled_targets,omitempty"`
+}
+
+func (s *Server) servicesReferencingUpstream(ep ExternalEndpoint) []string {
+	out := make([]string, 0)
+	for _, svc := range s.store.ListServices() {
+		for _, t := range svc.Targets {
+			if (t.Type == "upstream" || t.Type == "endpoint") && (t.TargetID == ep.ID || t.TargetID == ep.Name) {
+				out = append(out, svc.Name)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // nodeTargetCandidates 检查指定节点是否在线且存在状态为 ready、承载 targetModel 的推理实例。
@@ -58,7 +72,7 @@ func (s *Server) isTargetAvailable(svcName string, t ServiceTarget) bool {
 		return len(s.deploymentCandidates(t.TargetID, targetModel)) > 0
 	case "upstream", "endpoint":
 		ep, ok := s.store.GetEndpoint(t.TargetID)
-		if !ok {
+		if !ok || ep.Disabled {
 			return false
 		}
 		if ep.Kind == UpstreamKindCloudAPI && !ep.HealthCheck {
@@ -101,6 +115,11 @@ func (s *Server) evaluateServiceHealth(svc UnifiedService) serviceWithHealth {
 		p := t.Priority
 		if p <= 0 {
 			p = 1
+		}
+		if t.Type == "upstream" || t.Type == "endpoint" {
+			if ep, ok := s.store.GetEndpoint(t.TargetID); ok && ep.Disabled {
+				out.DisabledTargets++
+			}
 		}
 		avail := s.isTargetAvailable(svc.Name, t)
 		if avail {
@@ -192,6 +211,37 @@ func (s *Server) handleAdminServices(w http.ResponseWriter, r *http.Request) {
 		s.logger.Infof("saved unified service id=%s name=%s targets=%d enabled=%v",
 			saved.ID, saved.Name, len(saved.Targets), saved.Enabled)
 		writeJSON(w, http.StatusCreated, saved)
+	case http.MethodPatch:
+		var req struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if req.Enabled == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enabled field is required"})
+			return
+		}
+		var found UnifiedService
+		matched := false
+		for _, svc := range s.store.ListServices() {
+			if (req.ID != "" && svc.ID == req.ID) || (req.ID == "" && req.Name != "" && svc.Name == req.Name) {
+				found = svc
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "service not found"})
+			return
+		}
+		found.Enabled = *req.Enabled
+		saved := s.store.SaveService(found)
+		s.logger.Infof("toggled unified service id=%s name=%s enabled=%v", saved.ID, saved.Name, saved.Enabled)
+		writeJSON(w, http.StatusOK, s.evaluateServiceHealth(saved))
 	case http.MethodDelete:
 		id := r.URL.Query().Get("id")
 		if id == "" || !s.store.DeleteService(id) {
@@ -303,7 +353,7 @@ func (s *Server) forwardUnifiedService(w http.ResponseWriter, r *http.Request, s
 		switch t.Type {
 		case "upstream", "endpoint":
 			ep, ok := s.store.GetEndpoint(t.TargetID)
-			if !ok || (ep.HealthCheck && ep.Status == "offline") {
+			if !ok || ep.Disabled || (ep.HealthCheck && ep.Status == "offline") {
 				lastErr = fmt.Sprintf("upstream %q unavailable", t.TargetID)
 				continue
 			}

@@ -111,7 +111,7 @@ func (s *Server) runEndpointHealthLoop(ctx context.Context) {
 
 func (s *Server) probeEndpoints(ctx context.Context) {
 	for _, ep := range s.store.ListAllUpstreams() {
-		if !ep.HealthCheck {
+		if ep.Disabled || !ep.HealthCheck {
 			continue
 		}
 		res := probeEndpoint(ctx, ep)
@@ -159,6 +159,8 @@ func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
 			APIKey      string            `json:"api_key"`
 			Models      []string          `json:"models"`
 			HealthCheck *bool             `json:"health_check"`
+			Enabled     *bool             `json:"enabled"`
+			Disabled    *bool             `json:"disabled"`
 			Labels      map[string]string `json:"labels"`
 			Test        bool              `json:"test"`
 		}
@@ -192,21 +194,36 @@ func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		apiKey := strings.TrimSpace(req.APIKey)
-		// 编辑模式下若前端未重填密钥，探测时自动复用已保存的密钥
-		if (apiKey == "" || strings.Contains(apiKey, "****")) && (req.ID != "" || req.Name != "") {
+		var (
+			existingEp ExternalEndpoint
+			hasExist   bool
+		)
+		if req.ID != "" || req.Name != "" {
 			lookupKey := req.ID
 			if lookupKey == "" {
 				lookupKey = req.Name
 			}
-			if existing, ok := s.store.GetEndpoint(lookupKey); ok {
-				apiKey = existing.APIKey
-			}
+			existingEp, hasExist = s.store.GetEndpoint(lookupKey)
+		}
+
+		apiKey := strings.TrimSpace(req.APIKey)
+		// 编辑模式下若前端未重填密钥，探测时自动复用已保存的密钥
+		if (apiKey == "" || strings.Contains(apiKey, "****")) && hasExist {
+			apiKey = existingEp.APIKey
 		}
 
 		healthCheck := kind == UpstreamKindSelfHosted
 		if req.HealthCheck != nil {
 			healthCheck = *req.HealthCheck
+		}
+		disabled := false
+		if hasExist {
+			disabled = existingEp.Disabled
+		}
+		if req.Disabled != nil {
+			disabled = *req.Disabled
+		} else if req.Enabled != nil {
+			disabled = !*req.Enabled
 		}
 
 		ep := ExternalEndpoint{
@@ -218,6 +235,7 @@ func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
 			APIKey:      apiKey,
 			Models:      req.Models,
 			HealthCheck: healthCheck,
+			Disabled:    disabled,
 			Labels:      req.Labels,
 		}
 
@@ -237,7 +255,11 @@ func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if healthCheck {
+		if ep.Disabled {
+			ep.Status = "disabled"
+			ep.LastLatencyMS = 0
+			ep.LastError = ""
+		} else if healthCheck {
 			res := probeEndpoint(r.Context(), ep)
 			if res.OK {
 				ep.Status = "online"
@@ -255,10 +277,68 @@ func (s *Server) handleAdminUpstreams(w http.ResponseWriter, r *http.Request) {
 		}
 
 		saved := s.store.SaveEndpoint(ep)
-		s.logger.Infof("saved external upstream: id=%s name=%s kind=%s base_url=%s status=%s models=%d",
-			saved.ID, saved.Name, saved.Kind, saved.BaseURL, saved.Status, len(saved.Models))
+		s.logger.Infof("saved external upstream: id=%s name=%s kind=%s base_url=%s status=%s disabled=%v models=%d",
+			saved.ID, saved.Name, saved.Kind, saved.BaseURL, saved.Status, saved.Disabled, len(saved.Models))
 		saved.APIKey = maskSecret(saved.APIKey)
 		writeJSON(w, http.StatusCreated, saved)
+
+	case http.MethodPatch:
+		var req struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			Enabled  *bool  `json:"enabled"`
+			Disabled *bool  `json:"disabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		lookupKey := strings.TrimSpace(req.ID)
+		if lookupKey == "" {
+			lookupKey = strings.TrimSpace(req.Name)
+		}
+		ep, ok := s.store.GetEndpoint(lookupKey)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream not found"})
+			return
+		}
+		if req.Disabled != nil {
+			ep.Disabled = *req.Disabled
+		} else if req.Enabled != nil {
+			ep.Disabled = !*req.Enabled
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enabled or disabled field is required"})
+			return
+		}
+		if ep.Disabled {
+			ep.Status = "disabled"
+			ep.LastLatencyMS = 0
+			ep.LastError = ""
+		} else if ep.HealthCheck {
+			res := probeEndpoint(r.Context(), ep)
+			if res.OK {
+				ep.Status = "online"
+			} else {
+				ep.Status = "offline"
+			}
+			ep.LastLatencyMS = res.LatencyMS
+			ep.LastCheckAt = time.Now().UTC().Format(time.RFC3339)
+			ep.LastError = res.Err
+			if len(ep.Models) == 0 {
+				ep.Models = res.Models
+			}
+		} else {
+			ep.Status = "online"
+		}
+		saved := s.store.SaveEndpoint(ep)
+		affected := s.servicesReferencingUpstream(saved)
+		s.logger.Infof("toggled external upstream: id=%s name=%s disabled=%v status=%s affected_services=%v",
+			saved.ID, saved.Name, saved.Disabled, saved.Status, affected)
+		saved.APIKey = maskSecret(saved.APIKey)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"item":              saved,
+			"affected_services": affected,
+		})
 
 	case http.MethodDelete:
 		target := strings.TrimSpace(r.URL.Query().Get("id"))

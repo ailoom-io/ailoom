@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,7 +66,7 @@ type RequestLogFilter struct {
 
 // UsageDailyPoint 表示按天汇总的请求与 Token 消耗。
 type UsageDailyPoint struct {
-	Date        string `json:"date"` // YYYY-MM-DD (UTC)
+	Date        string `json:"date"` // YYYY-MM-DD (Hub 统计时区)
 	Requests    int64  `json:"requests"`
 	Errors      int64  `json:"errors"`
 	TotalTokens int64  `json:"total_tokens"`
@@ -93,6 +94,7 @@ type UsageServiceStat struct {
 // UsageReport 汇总近 N 天的每日趋势、按 Key 与按服务维度消耗。
 type UsageReport struct {
 	Days         int                `json:"days"`
+	Timezone     string             `json:"timezone,omitempty"`
 	TotalReqs    int64              `json:"total_requests"`
 	TotalErrors  int64              `json:"total_errors"`
 	TotalTokens  int64              `json:"total_tokens"`
@@ -117,6 +119,84 @@ type RequestLogStore struct {
 	filePath string
 	capacity int
 	entries  []RequestLogEntry
+	statsLoc *time.Location
+}
+
+// SetLocation 设置统计归日与配额切分使用的时区（nil 回退到 time.Local）。
+func (r *RequestLogStore) SetLocation(loc *time.Location) {
+	r.mu.Lock()
+	r.statsLoc = loc
+	r.mu.Unlock()
+}
+
+func (r *RequestLogStore) location() *time.Location {
+	if r.statsLoc != nil {
+		return r.statsLoc
+	}
+	return time.Local
+}
+
+// formatUTCOffset 将时区偏移格式化为 UTC、UTC+8、UTC+5:30 等可读形式（完整支持半小时/45分钟时区）。
+func formatUTCOffset(loc *time.Location, at time.Time) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	_, offSec := at.In(loc).Zone()
+	if offSec == 0 {
+		return "UTC"
+	}
+	sign := "+"
+	if offSec < 0 {
+		sign = "-"
+		offSec = -offSec
+	}
+	h := offSec / 3600
+	m := (offSec % 3600) / 60
+	if m == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, h)
+	}
+	return fmt.Sprintf("UTC%s%d:%02d", sign, h, m)
+}
+
+// formatLocationLabel 返回用于 UI 展示的 Hub 统计时区标签，例如 "Asia/Shanghai (UTC+8)" 或 "UTC"。
+func formatLocationLabel(loc *time.Location, at time.Time) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	offset := formatUTCOffset(loc, at)
+	name := loc.String()
+	if name == "" || name == "UTC" || name == "Local" {
+		return offset
+	}
+	return fmt.Sprintf("%s (%s)", name, offset)
+}
+
+func parseRFC3339Time(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// timestampDayMonth 将 RFC3339 时间戳换算到指定统计时区后的自然日与自然月（YYYY-MM-DD / YYYY-MM）。
+func timestampDayMonth(raw string, loc *time.Location) (string, string) {
+	if loc == nil {
+		loc = time.Local
+	}
+	if t, ok := parseRFC3339Time(raw); ok {
+		lt := t.In(loc)
+		return lt.Format("2006-01-02"), lt.Format("2006-01")
+	}
+	if len(raw) >= 10 {
+		return raw[:10], raw[:7]
+	}
+	return "", ""
 }
 
 func NewRequestLogStore(filePath string, capacity int) *RequestLogStore {
@@ -306,11 +386,23 @@ func (r *RequestLogStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
 	if keyID == "" {
 		return 0
 	}
+	sinceTime, hasSinceTime := parseRFC3339Time(sinceRFC3339)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var sum int64
 	for _, e := range r.entries {
-		if e.CallerID == keyID && e.Timestamp >= sinceRFC3339 {
+		if e.CallerID != keyID {
+			continue
+		}
+		if hasSinceTime {
+			if et, ok := parseRFC3339Time(e.Timestamp); ok {
+				if !et.Before(sinceTime) {
+					sum += e.TotalTokens
+				}
+				continue
+			}
+		}
+		if e.Timestamp >= sinceRFC3339 {
 			sum += e.TotalTokens
 		}
 	}
@@ -320,9 +412,10 @@ func (r *RequestLogStore) KeyTokenUsageSince(keyID, sinceRFC3339 string) int64 {
 func (r *RequestLogStore) UsageSummary(days int, keyID string) UsageReport {
 	days = normalizeUsageDays(days)
 	keyID = strings.TrimSpace(keyID)
-	now := time.Now().UTC()
-	sinceDate := now.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
-	sinceTS := sinceDate + "T00:00:00Z"
+	r.mu.RLock()
+	loc := r.location()
+	now := time.Now().In(loc)
+	sinceStart := time.Date(now.Year(), now.Month(), now.Day()-(days-1), 0, 0, 0, 0, loc)
 	todayPrefix := now.Format("2006-01-02")
 	monthPrefix := now.Format("2006-01")
 
@@ -335,7 +428,6 @@ func (r *RequestLogStore) UsageSummary(days int, keyID string) UsageReport {
 	svcMap := make(map[string]*UsageServiceStat)
 
 	var totalReqs, totalErrs, totalToks int64
-	r.mu.RLock()
 	for _, e := range r.entries {
 		if !isInferencePath(e.Path) {
 			continue
@@ -343,20 +435,25 @@ func (r *RequestLogStore) UsageSummary(days int, keyID string) UsageReport {
 		if keyID != "" && e.CallerID != keyID {
 			continue
 		}
+		entryDay, entryMonth := timestampDayMonth(e.Timestamp, loc)
 		if e.CallerID != "" {
 			ks, ok := keyMap[e.CallerID]
 			if !ok {
 				ks = &UsageKeyStat{KeyID: e.CallerID, KeyName: e.CallerName}
 				keyMap[e.CallerID] = ks
 			}
-			if strings.HasPrefix(e.Timestamp, todayPrefix) {
+			if entryDay == todayPrefix {
 				ks.DailyTokens += e.TotalTokens
 			}
-			if strings.HasPrefix(e.Timestamp, monthPrefix) {
+			if entryMonth == monthPrefix {
 				ks.MonthlyTokens += e.TotalTokens
 			}
 		}
-		if e.Timestamp < sinceTS {
+		if et, ok := parseRFC3339Time(e.Timestamp); ok {
+			if et.Before(sinceStart) {
+				continue
+			}
+		} else if entryDay < sinceStart.Format("2006-01-02") {
 			continue
 		}
 		totalReqs++
@@ -365,8 +462,8 @@ func (r *RequestLogStore) UsageSummary(days int, keyID string) UsageReport {
 		}
 		totalToks += e.TotalTokens
 
-		if len(e.Timestamp) >= 10 {
-			if dp, ok := dailyMap[e.Timestamp[:10]]; ok {
+		if entryDay != "" {
+			if dp, ok := dailyMap[entryDay]; ok {
 				dp.Requests++
 				if e.Status >= 400 {
 					dp.Errors++
@@ -402,7 +499,9 @@ func (r *RequestLogStore) UsageSummary(days int, keyID string) UsageReport {
 	}
 	r.mu.RUnlock()
 
-	return buildUsageReport(days, totalReqs, totalErrs, totalToks, dailyMap, keyMap, svcMap)
+	report := buildUsageReport(days, totalReqs, totalErrs, totalToks, dailyMap, keyMap, svcMap)
+	report.Timezone = formatLocationLabel(loc, now)
+	return report
 }
 
 func normalizeUsageDays(days int) int {

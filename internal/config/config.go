@@ -8,6 +8,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
+	_ "time/tzdata"
 
 	"github.com/ailoom-io/ailoom/pkg/security"
 	"github.com/ailoom-io/ailoom/pkg/telemetry"
@@ -32,6 +34,8 @@ type HubConfig struct {
 	GRPCListenAddr       string `json:"grpc_listen_addr"`
 	HTTPListenAddr       string `json:"http_listen_addr"`
 	AdminListenAddr      string `json:"admin_listen_addr,omitempty"` // 可选：配置后将 Web 管理台与 /api/v1/* 独立到该端口，http_listen_addr 仅暴露 /v1/* 推理出口
+	PublicHTTPURL        string `json:"public_http_url,omitempty"`   // 可选：前置 Nginx/反向代理对外暴露的 HTTP(S) 基址（如 https://ai.example.com），用于控制台展示与 join 命令
+	PublicGRPCAddr       string `json:"public_grpc_addr,omitempty"`  // 可选：节点直连 Hub gRPC 隧道的对外地址（如 1.2.3.4:9443），用于控制台展示与 join 自动配置
 	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
 	DeploymentTimeoutSec int    `json:"deployment_timeout_sec,omitempty"` // 等待节点部署回执的超时
 	CircuitBreakerSec    int    `json:"circuit_breaker_sec,omitempty"`    // 节点路由失败后的熔断窗口
@@ -43,6 +47,7 @@ type HubConfig struct {
 	LogFile                 string           `json:"log_file,omitempty"`
 	DBFile                  string           `json:"db_file,omitempty"`    // 默认 data/ailoom.db（嵌入式 SQLite，WAL 模式）
 	StateFile               string           `json:"state_file,omitempty"` // 旧版 JSON 状态文件；首次启动存在时自动无损迁入 db_file
+	Timezone                string           `json:"timezone,omitempty"`   // 统计与配额切分时区（IANA 名称如 "Asia/Shanghai"、"UTC"，留空或 "Local" 表示跟随 Hub 宿主机本地时区）
 	AlertWebhookURL         string           `json:"alert_webhook_url,omitempty"` // 告警外发 Webhook（支持飞书/钉钉/企业微信/Slack/通用 HTTP）
 	TLS                     security.Config  `json:"tls"`
 	Auth                    AuthConfig       `json:"auth,omitempty"`
@@ -179,7 +184,7 @@ func LoadHubConfig(path string) (*HubConfig, error) {
 		cfg.HeartbeatIntervalSec = 15
 	}
 	if cfg.DeploymentTimeoutSec <= 0 {
-		cfg.DeploymentTimeoutSec = 90
+		cfg.DeploymentTimeoutSec = 300
 	}
 	if cfg.CircuitBreakerSec <= 0 {
 		cfg.CircuitBreakerSec = 60
@@ -197,7 +202,24 @@ func LoadHubConfig(path string) (*HubConfig, error) {
 	if cfg.StateFile == "" {
 		cfg.StateFile = "data/hub-state.json"
 	}
+	if _, err := cfg.EffectiveLocation(); err != nil {
+		return nil, fmt.Errorf("hub config: %w", err)
+	}
 	return &cfg, nil
+}
+
+// EffectiveLocation 返回 Hub 统计与配额切分使用的时区。
+// 留空或 "Local" 表示跟随 Hub 宿主机本地时区；否则按 IANA 时区名称解析（如 "Asia/Shanghai"、"UTC"）。
+func (c *HubConfig) EffectiveLocation() (*time.Location, error) {
+	tz := strings.TrimSpace(c.Timezone)
+	if tz == "" || strings.EqualFold(tz, "local") {
+		return time.Local, nil
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", c.Timezone, err)
+	}
+	return loc, nil
 }
 
 // EffectiveLatencySLAMs 返回推理 TTFT P95 告警阈值（毫秒）；<=0 表示关闭该告警。

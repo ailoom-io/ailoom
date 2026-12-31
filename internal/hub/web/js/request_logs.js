@@ -1,4 +1,4 @@
-import { $, badge } from "./dom.js";
+import { $, badge, formatTimestamp, updateTimeZoneUI } from "./dom.js";
 import { apiFetch } from "./api.js";
 
 const REQ_LOG_PAGE_SIZE = 20;
@@ -34,6 +34,7 @@ export async function fetchRequestLogs() {
     const items = data.logs || [];
     const total = data.total || 0;
     $("reqlog-total").textContent = `${total} record(s)`;
+    updateTimeZoneUI();
 
     tbody.innerHTML = "";
     if (!items.length) {
@@ -48,7 +49,8 @@ export async function fetchRequestLogs() {
       // 1. Time
       const tdTime = document.createElement("td");
       tdTime.className = "mono-cell";
-      tdTime.textContent = (entry.timestamp || "").replace("T", " ").replace("Z", "");
+      tdTime.textContent = formatTimestamp(entry.timestamp);
+      if (entry.timestamp) tdTime.title = `UTC: ${entry.timestamp}`;
       tr.appendChild(tdTime);
 
       // 2. Status

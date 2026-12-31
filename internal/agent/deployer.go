@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ailoom-io/ailoom/internal/config"
@@ -113,6 +115,9 @@ type Deployer struct {
 	logger    *logging.Logger
 	docker    DeployExecutor
 	k8s       DeployExecutor
+
+	rtMu     sync.Mutex
+	runtimes map[string]string // workload -> "lmstudio" | "ollama" | "docker" | "k8s"
 }
 
 func NewDeployer(nodeID string, dockerCFG config.DockerConfig, k8sCFG config.K8sConfig, gpuAllow []int, logger *logging.Logger) *Deployer {
@@ -125,7 +130,22 @@ func NewDeployer(nodeID string, dockerCFG config.DockerConfig, k8sCFG config.K8s
 		logger:    logger,
 		docker:    newDockerExecutor(nodeID, dockerCFG, root, logger),
 		k8s:       newK8sExecutor(nodeID, k8sCFG, root, logger),
+		runtimes:  make(map[string]string),
 	}
+}
+
+func (d *Deployer) setWorkloadRuntime(workload, rt string) {
+	d.rtMu.Lock()
+	d.runtimes[workload] = rt
+	d.rtMu.Unlock()
+}
+
+func (d *Deployer) popWorkloadRuntime(workload string) string {
+	d.rtMu.Lock()
+	rt := d.runtimes[workload]
+	delete(d.runtimes, workload)
+	d.rtMu.Unlock()
+	return rt
 }
 
 func modelRootOf(cfg config.DockerConfig) string {
@@ -135,32 +155,42 @@ func modelRootOf(cfg config.DockerConfig) string {
 	return "./models"
 }
 
+// ProgressFunc reports deployment/download progress back to Hub.
+type ProgressFunc func(stage string, percent float32, message string)
+
 // pickExecutor 决定本次落地方式：显式开启的 K8s 优先，其次 Docker；
-// 都不可用时返回 nil，由调用方降级为 simulated（保持控制面链路可跑通）。
-func (d *Deployer) pickExecutor(ctx context.Context) DeployExecutor {
+// 显式开启但守护进程不可达时直接报错（不再静默伪装成 simulated）；
+// 两者均未开启时返回 nil，走无容器测试环境的 simulated 路径。
+func (d *Deployer) pickExecutor(ctx context.Context) (DeployExecutor, error) {
 	if d.k8sCFG.Enabled {
 		if d.k8s.Available(ctx) {
-			return d.k8s
+			return d.k8s, nil
 		}
-		d.logger.Warnf("k8s executor enabled but cluster is unreachable, falling back to simulated")
-		return nil
+		return nil, fmt.Errorf("k8s executor is enabled in agent.json but cluster is unreachable")
 	}
 	if d.dockerCFG.Enabled {
 		if d.docker.Available(ctx) {
-			return d.docker
+			return d.docker, nil
 		}
-		d.logger.Warnf("docker unavailable, falling back to simulated")
+		return nil, fmt.Errorf("docker is enabled in agent.json but Docker daemon is unreachable (start Docker Desktop / dockerd or disable docker.enabled)")
 	}
-	return nil
+	return nil, nil
 }
 
 // Deploy ensures the weights exist locally (reusing matching SHA-256 files or
-// downloading from sourceURL into .part + atomic rename), enforces the authorized
+// downloading from sourceURL into .part with HTTP Range resume + atomic rename), enforces the authorized
 // GPU pool, then starts the workload through the configured executor.
-//
-// replicaIndex 区分同一模型在同一节点上的多个副本：工作负载名与默认端口都带上序号，
-// 否则多副本会互相覆盖。
-func (d *Deployer) Deploy(ctx context.Context, modelID, sourceURL, engine, wantSHA string, gpus []int32, port, replicaIndex int) DeployOutcome {
+func (d *Deployer) Deploy(ctx context.Context, modelID, sourceURL, engine, wantSHA string, gpus []int32, port, replicaIndex int, onProgress ...ProgressFunc) DeployOutcome {
+	var progress ProgressFunc
+	if len(onProgress) > 0 {
+		progress = onProgress[0]
+	}
+	report := func(stage string, pct float32, msg string) {
+		if progress != nil {
+			progress(stage, pct, msg)
+		}
+	}
+
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return DeployOutcome{Err: fmt.Errorf("model_id is required")}
@@ -175,7 +205,8 @@ func (d *Deployer) Deploy(ctx context.Context, modelID, sourceURL, engine, wantS
 		return DeployOutcome{Err: err}
 	}
 
-	if err := d.ensureWeights(ctx, modelID, sourceURL, wantSHA); err != nil {
+	destPath, err := d.ensureWeights(ctx, modelID, sourceURL, wantSHA, report)
+	if err != nil {
 		return DeployOutcome{Err: err}
 	}
 	resolvedPath, localHit := d.resolveLocalRelPath(modelID)
@@ -185,21 +216,40 @@ func (d *Deployer) Deploy(ctx context.Context, modelID, sourceURL, engine, wantS
 		hostPort = defaultHostPort(modelID, replicaIndex)
 	}
 	workload := d.workloadName(modelID, replicaIndex)
+	normEngine := normalizeEngine(engine)
 
-	exec := d.pickExecutor(ctx)
-	if exec == nil {
+	// LM Studio 为本机原生推理引擎，不走 Docker 容器；权重就绪后自动导入（硬链接优先，跨盘回退拷贝）并加载。
+	if normEngine == "lmstudio" {
+		return d.deployLMStudio(ctx, workload, modelID, destPath, resolvedPath, len(selected), report)
+	}
+
+	// 本机未启用 Docker/K8s 但安装了原生 ollama CLI 时，直接通过 Modelfile 导入并服务。
+	if normEngine == "ollama" && !d.k8sCFG.Enabled && !d.dockerCFG.Enabled {
+		if _, lookErr := exec.LookPath("ollama"); lookErr == nil {
+			return d.deployLocalOllama(ctx, workload, modelID, destPath, len(selected), report)
+		}
+	}
+
+	execRunner, pickErr := d.pickExecutor(ctx)
+	if pickErr != nil {
+		return DeployOutcome{Err: pickErr}
+	}
+	if execRunner == nil {
+		report("ready", 100, "simulated runtime ready")
 		return DeployOutcome{Runtime: "simulated", InstanceID: "sim-" + workload, AssignedGPUs: len(selected), Port: hostPort}
 	}
 
+	report("starting", 99, fmt.Sprintf("starting %s workload (%s)...", normEngine, execRunner.Kind()))
 	spec, err := buildSpec(workload, modelID, resolvedPath, engine, replicaIndex, hostPort, selected, d.modelRoot(), localHit)
 	if err != nil {
 		return DeployOutcome{Err: err}
 	}
-	instanceID, err := exec.Deploy(ctx, spec)
+	instanceID, err := execRunner.Deploy(ctx, spec)
 	if err != nil {
-		return DeployOutcome{Runtime: exec.Kind(), Err: err}
+		return DeployOutcome{Runtime: execRunner.Kind(), Err: err}
 	}
-	return DeployOutcome{Runtime: exec.Kind(), InstanceID: instanceID, AssignedGPUs: len(selected), Port: hostPort}
+	report("ready", 100, "running")
+	return DeployOutcome{Runtime: execRunner.Kind(), InstanceID: instanceID, AssignedGPUs: len(selected), Port: hostPort}
 }
 
 // Reconcile 在 Agent 启动时扫描本机已开启执行器中存活的受管工作负载，供推理代理恢复路由表。
@@ -233,11 +283,40 @@ func (d *Deployer) Close() {
 
 // Unload stops and removes the workload created for a model replica.
 func (d *Deployer) Unload(ctx context.Context, modelID string, replicaIndex int) DeployOutcome {
+	workload := d.workloadName(modelID, replicaIndex)
 	spec := DeploySpec{
-		WorkloadName: d.workloadName(modelID, replicaIndex),
+		WorkloadName: workload,
 		ModelID:      modelID,
 		ReplicaIndex: replicaIndex,
 		ModelRoot:    d.modelRoot(),
+	}
+	rt := d.popWorkloadRuntime(workload)
+	if rt == "lmstudio" {
+		if _, err := exec.LookPath("lms"); err == nil {
+			out, runErr := execRun(ctx, nil, "lms", "unload", modelID)
+			if runErr != nil {
+				userRepo := "ailoom/" + sanitizeName(modelID)
+				if key := findLMStudioModelKey(ctx, userRepo, modelID, ""); key != "" {
+					_, runErr = execRun(ctx, nil, "lms", "unload", key)
+				}
+			}
+			if runErr != nil {
+				d.logger.Warnf("lms unload %q warning: %v (%s)", modelID, runErr, truncate(string(out), 160))
+			} else {
+				d.logger.Infof("unloaded model=%s from LM Studio (VRAM released)", modelID)
+			}
+		}
+		return DeployOutcome{Runtime: "lmstudio"}
+	}
+	if rt == "ollama" {
+		if _, err := exec.LookPath("ollama"); err == nil {
+			if out, runErr := execRun(ctx, nil, "ollama", "stop", modelID); runErr != nil {
+				d.logger.Warnf("ollama stop %q warning: %v (%s)", modelID, runErr, truncate(string(out), 160))
+			} else {
+				d.logger.Infof("stopped model=%s in Ollama (VRAM released)", modelID)
+			}
+		}
+		return DeployOutcome{Runtime: "ollama"}
 	}
 	switch {
 	case d.k8sCFG.Enabled && d.k8s.Available(ctx):
@@ -398,17 +477,17 @@ func (d *Deployer) resolveGPUs(requested []int) ([]int, error) {
 }
 
 // ensureWeights 优先复用节点本地已有的权重文件（只要 SHA-256 匹配就免下载，支持用户手工拷贝）；
-// 本地未命中且提供了 sourceURL 时，先下载到 .part 临时文件，校验 SHA-256 后再原子落盘。
-func (d *Deployer) ensureWeights(ctx context.Context, modelID, sourceURL, want string) error {
+// 本地未命中且提供了 sourceURL 时，支持 HTTP Range 断点续传到 .part 临时文件，校验 SHA-256 后再原子落盘。
+func (d *Deployer) ensureWeights(ctx context.Context, modelID, sourceURL, want string, report ProgressFunc) (string, error) {
 	want = strings.TrimSpace(want)
 	sourceURL = strings.TrimSpace(sourceURL)
 	if want == "" && sourceURL == "" {
-		return nil
+		return "", nil
 	}
 	root := d.modelRoot()
 	base, err := safeJoin(root, modelID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	candidates := []string{
 		base,
@@ -426,25 +505,34 @@ func (d *Deployer) ensureWeights(ctx context.Context, modelID, sourceURL, want s
 		}
 		if want == "" {
 			d.logger.Infof("weights cache hit (local) model=%s path=%s", modelID, path)
-			return nil
+			if report != nil {
+				report("verified", 95, "reused local weights")
+			}
+			return path, nil
+		}
+		if report != nil {
+			report("verifying", 90, "verifying local weights SHA-256...")
 		}
 		sum, hashErr := fileSHA256(path)
 		if hashErr != nil {
-			return fmt.Errorf("hash weights %s: %w", path, hashErr)
+			return "", fmt.Errorf("hash weights %s: %w", path, hashErr)
 		}
 		if strings.EqualFold(sum, want) {
 			d.logger.Infof("weights verified (local cache hit) model=%s sha256=%s", modelID, sum)
-			return nil
+			if report != nil {
+				report("verified", 95, "reused verified local weights")
+			}
+			return path, nil
 		}
 		mismatchErr = fmt.Errorf("SHA256 mismatch for %s: want %s, got %s", modelID, want, sum)
 	}
 	if sourceURL == "" {
 		if mismatchErr != nil {
-			return mismatchErr
+			return "", mismatchErr
 		}
-		return fmt.Errorf("weights for %s not found under %s, cannot verify SHA256", modelID, root)
+		return "", fmt.Errorf("weights for %s not found under %s, cannot verify SHA256", modelID, root)
 	}
-	return d.downloadWeight(ctx, modelID, base, sourceURL, want)
+	return d.downloadWeight(ctx, modelID, base, sourceURL, want, report)
 }
 
 // normalizeModelDownloadURL 将常见的 HuggingFace / HF-Mirror / ModelScope 网页链接自动转为直链。
@@ -467,7 +555,7 @@ func normalizeModelDownloadURL(raw string) string {
 	}
 }
 
-func (d *Deployer) downloadWeight(ctx context.Context, modelID, basePath, sourceURL, wantSHA string) error {
+func (d *Deployer) downloadWeight(ctx context.Context, modelID, basePath, sourceURL, wantSHA string, report ProgressFunc) (string, error) {
 	dlURL := normalizeModelDownloadURL(sourceURL)
 	destPath := basePath
 	if u, err := url.Parse(dlURL); err == nil {
@@ -477,51 +565,183 @@ func (d *Deployer) downloadWeight(ctx context.Context, modelID, basePath, source
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-		return fmt.Errorf("prepare model dir: %w", err)
+		return "", fmt.Errorf("prepare model dir: %w", err)
 	}
 	partPath := destPath + ".part"
-	_ = os.Remove(partPath)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return fmt.Errorf("build download request: %w", err)
+	var existingSize int64
+	if st, err := os.Stat(partPath); err == nil && !st.IsDir() && st.Size() > 0 {
+		existingSize = st.Size()
 	}
-	d.logger.Infof("downloading weights model=%s url=%s -> %s", modelID, dlURL, destPath)
+
 	client := &http.Client{Timeout: 0, Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}}
-	resp, err := client.Do(req)
+	doRequest := func(offset int64) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build download request: %w", err)
+		}
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		return client.Do(req)
+	}
+
+	resp, err := doRequest(existingSize)
 	if err != nil {
-		return fmt.Errorf("download weights %s: %w", dlURL, err)
+		return "", fmt.Errorf("download weights %s: %w", dlURL, err)
+	}
+
+	// 若 .part 已完整或超出远端长度（HTTP 416），先校验是否已完整下载；否则清空重下。
+	if existingSize > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		_ = resp.Body.Close()
+		if wantSHA != "" {
+			if sum, herr := fileSHA256(partPath); herr == nil && strings.EqualFold(sum, wantSHA) {
+				if err := os.Rename(partPath, destPath); err == nil {
+					d.logger.Infof("finalized completed partial weights model=%s sha256=%s path=%s", modelID, sum, destPath)
+					return destPath, nil
+				}
+			}
+		}
+		existingSize = 0
+		_ = os.Remove(partPath)
+		resp, err = doRequest(0)
+		if err != nil {
+			return "", fmt.Errorf("download weights %s: %w", dlURL, err)
+		}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("download weights %s: HTTP %d", dlURL, resp.StatusCode)
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return "", fmt.Errorf("download weights %s: HTTP %d", dlURL, resp.StatusCode)
 	}
 
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("create temp weight file: %w", err)
+	resumed := existingSize > 0 && resp.StatusCode == http.StatusPartialContent
+	openFlags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if resumed {
+		openFlags = os.O_WRONLY | os.O_APPEND
+		d.logger.Infof("resuming weights download model=%s from %s url=%s -> %s", modelID, formatBytesHuman(existingSize), dlURL, destPath)
+	} else {
+		existingSize = 0
+		d.logger.Infof("downloading weights model=%s url=%s -> %s", modelID, dlURL, destPath)
 	}
-	hasher := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, hasher), resp.Body)
+
+	var totalSize int64
+	if resp.ContentLength > 0 {
+		totalSize = existingSize + resp.ContentLength
+	}
+
+	f, err := os.OpenFile(partPath, openFlags, 0600)
+	if err != nil {
+		return "", fmt.Errorf("open temp weight file: %w", err)
+	}
+
+	startAt := time.Now()
+	lastReport := time.Time{}
+	downloaded := existingSize
+	sessionBytes := int64(0)
+	buf := make([]byte, 256*1024)
+
+	emitProgress := func(force bool) {
+		if report == nil {
+			return
+		}
+		now := time.Now()
+		if !force && now.Sub(lastReport) < time.Second {
+			return
+		}
+		lastReport = now
+		elapsed := now.Sub(startAt).Seconds()
+		var speed float64
+		if elapsed > 0.2 {
+			speed = float64(sessionBytes) / elapsed
+		}
+		var pct float32
+		var msg string
+		if totalSize > 0 {
+			pct = float32(float64(downloaded) * 95.0 / float64(totalSize))
+			if pct > 95 {
+				pct = 95
+			}
+			msg = fmt.Sprintf("%s / %s (%.1f%%) · %s/s", formatBytesHuman(downloaded), formatBytesHuman(totalSize), float64(downloaded)*100/float64(totalSize), formatBytesHuman(int64(speed)))
+		} else {
+			msg = fmt.Sprintf("%s · %s/s", formatBytesHuman(downloaded), formatBytesHuman(int64(speed)))
+		}
+		if resumed && sessionBytes == 0 {
+			msg = "resuming · " + msg
+		}
+		report("downloading", pct, msg)
+	}
+	emitProgress(true)
+
+	var copyErr error
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			wn, werr := f.Write(buf[:n])
+			downloaded += int64(wn)
+			sessionBytes += int64(wn)
+			if werr != nil {
+				copyErr = werr
+				break
+			}
+			emitProgress(false)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			copyErr = rerr
+			break
+		}
+	}
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(partPath)
+		// 中断/断网时保留 .part 文件，下次部署自动断点续传
 		if copyErr != nil {
-			return fmt.Errorf("write weight file: %w", copyErr)
+			return "", fmt.Errorf("download interrupted at %s (partial file preserved for resume): %w", formatBytesHuman(downloaded), copyErr)
 		}
-		return fmt.Errorf("close weight file: %w", closeErr)
+		return "", fmt.Errorf("close weight file: %w", closeErr)
 	}
-	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	emitProgress(true)
+
+	if report != nil {
+		report("verifying", 97, "verifying SHA-256...")
+	}
+	gotSHA, hashErr := fileSHA256(partPath)
+	if hashErr != nil {
+		return "", fmt.Errorf("hash downloaded weight file: %w", hashErr)
+	}
 	if wantSHA != "" && !strings.EqualFold(gotSHA, wantSHA) {
 		_ = os.Remove(partPath)
-		return fmt.Errorf("downloaded SHA256 mismatch for %s: want %s, got %s", modelID, wantSHA, gotSHA)
+		return "", fmt.Errorf("downloaded SHA256 mismatch for %s: want %s, got %s", modelID, wantSHA, gotSHA)
 	}
 	if err := os.Rename(partPath, destPath); err != nil {
-		_ = os.Remove(partPath)
-		return fmt.Errorf("finalize weight file: %w", err)
+		return "", fmt.Errorf("finalize weight file: %w", err)
 	}
 	d.logger.Infof("weights downloaded & verified model=%s sha256=%s path=%s", modelID, gotSHA, destPath)
-	return nil
+	return destPath, nil
+}
+
+func formatBytesHuman(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	const (
+		kb = 1024.0
+		mb = 1024.0 * 1024.0
+		gb = 1024.0 * 1024.0 * 1024.0
+	)
+	fb := float64(b)
+	switch {
+	case fb >= gb:
+		return fmt.Sprintf("%.2f GB", fb/gb)
+	case fb >= mb:
+		return fmt.Sprintf("%.1f MB", fb/mb)
+	case fb >= kb:
+		return fmt.Sprintf("%.1f KB", fb/kb)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 func (d *Deployer) workloadName(modelID string, replicaIndex int) string {
@@ -609,4 +829,148 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+// findLMStudioModelKey queries `lms ls --json` to resolve the exact modelKey LM Studio assigned
+// (LM Studio normalizes GGUF filenames by stripping quantization suffixes like -Q4_K_M).
+func findLMStudioModelKey(ctx context.Context, userRepo, modelID, fileName string) string {
+	out, err := execRun(ctx, nil, "lms", "ls", "--json")
+	if err != nil {
+		return ""
+	}
+	var items []struct {
+		ModelKey string `json:"modelKey"`
+		Path     string `json:"path"`
+	}
+	if err := json.Unmarshal(out, &items); err != nil {
+		return ""
+	}
+	repoPrefix := strings.ToLower(strings.TrimRight(userRepo, "/") + "/")
+	wantFile := strings.ToLower(strings.TrimSpace(fileName))
+	wantID := strings.ToLower(strings.TrimSpace(modelID))
+	for _, it := range items {
+		if strings.EqualFold(it.ModelKey, modelID) {
+			return it.ModelKey
+		}
+		p := strings.ToLower(filepath.ToSlash(it.Path))
+		if repoPrefix != "/" && strings.HasPrefix(p, repoPrefix) {
+			return it.ModelKey
+		}
+		if wantFile != "" && strings.HasSuffix(p, "/"+wantFile) {
+			return it.ModelKey
+		}
+		if wantID != "" && strings.Contains(p, "/"+wantID+"/") {
+			return it.ModelKey
+		}
+	}
+	return ""
+}
+
+// deployLMStudio closes the full local loop for LM Studio:
+// ensure server -> lookup modelKey in `lms ls --json` -> if missing, auto `lms import` (--hard-link, fallback --copy) -> lms load --identifier.
+func (d *Deployer) deployLMStudio(ctx context.Context, workload, modelID, destPath, resolvedPath string, gpuCount int, report ProgressFunc) DeployOutcome {
+	if _, lookErr := exec.LookPath("lms"); lookErr != nil {
+		return DeployOutcome{
+			Runtime: "lmstudio",
+			Err:     fmt.Errorf("lms CLI not found in PATH; install LM Studio CLI (`lms`) to deploy engine=lmstudio"),
+		}
+	}
+	report("starting", 98, "ensuring LM Studio server is running...")
+	_, _ = execRun(ctx, nil, "lms", "server", "start")
+
+	filePath := destPath
+	if filePath == "" && resolvedPath != "" {
+		filePath = filepath.Join(d.modelRoot(), resolvedPath)
+	}
+	userRepo := "ailoom/" + sanitizeName(modelID)
+	fileName := filepath.Base(filePath)
+
+	tryLoad := func(key string) ([]byte, error) {
+		return execRun(ctx, nil, "lms", "load", key, "--identifier", modelID, "--yes")
+	}
+
+	// 1. 先查 LM Studio 模型库中是否已有匹配模型，避免重复 import。
+	if existingKey := findLMStudioModelKey(ctx, userRepo, modelID, fileName); existingKey != "" {
+		report("starting", 99, fmt.Sprintf("loading %s in LM Studio...", existingKey))
+		if loadOut, err := tryLoad(existingKey); err == nil {
+			d.setWorkloadRuntime(workload, "lmstudio")
+			report("ready", 100, "loaded in LM Studio")
+			return DeployOutcome{Runtime: "lmstudio", InstanceID: workload, AssignedGPUs: gpuCount, Port: 1234}
+		} else {
+			return DeployOutcome{
+				Runtime: "lmstudio",
+				Err:     fmt.Errorf("lms load %q failed: %s", existingKey, truncate(string(loadOut), 240)),
+			}
+		}
+	}
+
+	// 2. 尚未导入：自动导入本地已下载/校验好的权重文件。
+	absPath, absErr := filepath.Abs(filePath)
+	if absErr != nil || absPath == "" {
+		return DeployOutcome{Runtime: "lmstudio", Err: fmt.Errorf("cannot resolve local weight path for %q", modelID)}
+	}
+	if _, statErr := os.Stat(absPath); statErr != nil {
+		return DeployOutcome{Runtime: "lmstudio", Err: fmt.Errorf("weight file not found at %s: %w", absPath, statErr)}
+	}
+
+	report("importing", 98, "importing GGUF into LM Studio library...")
+	d.logger.Infof("importing weights into LM Studio model=%s repo=%s path=%s", modelID, userRepo, absPath)
+	impOut, impErr := execRun(ctx, nil, "lms", "import", "-y", "--hard-link", "--user-repo", userRepo, absPath)
+	if impErr != nil {
+		// 跨盘符（如 D: -> C:）不支持硬链接，自动回退 --copy
+		d.logger.Infof("lms import --hard-link failed (%v), falling back to --copy", impErr)
+		impOut, impErr = execRun(ctx, nil, "lms", "import", "-y", "--copy", "--user-repo", userRepo, absPath)
+		if impErr != nil {
+			return DeployOutcome{
+				Runtime: "lmstudio",
+				Err:     fmt.Errorf("lms import failed: %s", truncate(string(impOut), 240)),
+			}
+		}
+	}
+
+	// 3. 重新查询 LM Studio 分配的真实 modelKey 并加载，同时固定 API identifier=modelID。
+	resolvedKey := findLMStudioModelKey(ctx, userRepo, modelID, fileName)
+	if resolvedKey == "" {
+		resolvedKey = userRepo
+	}
+	report("starting", 99, fmt.Sprintf("loading %s in LM Studio...", resolvedKey))
+	if loadOut, err := tryLoad(resolvedKey); err != nil {
+		return DeployOutcome{
+			Runtime: "lmstudio",
+			Err:     fmt.Errorf("lms load %q after import failed: %s", resolvedKey, truncate(string(loadOut), 240)),
+		}
+	}
+	d.setWorkloadRuntime(workload, "lmstudio")
+	report("ready", 100, "loaded in LM Studio")
+	return DeployOutcome{Runtime: "lmstudio", InstanceID: workload, AssignedGPUs: gpuCount, Port: 1234}
+}
+
+// deployLocalOllama imports a local GGUF into native Ollama via a temporary Modelfile (or pulls if no file) and exposes :11434.
+func (d *Deployer) deployLocalOllama(ctx context.Context, workload, modelID, destPath string, gpuCount int, report ProgressFunc) DeployOutcome {
+	if destPath != "" {
+		absPath, err := filepath.Abs(destPath)
+		if err == nil {
+			if _, statErr := os.Stat(absPath); statErr == nil {
+				report("importing", 98, "creating Ollama model from local weights...")
+				mfPath := absPath + ".Modelfile"
+				if werr := os.WriteFile(mfPath, []byte("FROM "+absPath+"\n"), 0600); werr != nil {
+					return DeployOutcome{Runtime: "ollama", Err: fmt.Errorf("write Modelfile: %w", werr)}
+				}
+				defer os.Remove(mfPath)
+				if out, cerr := execRun(ctx, nil, "ollama", "create", modelID, "-f", mfPath); cerr != nil {
+					return DeployOutcome{Runtime: "ollama", Err: fmt.Errorf("ollama create failed: %s", truncate(string(out), 240))}
+				}
+				d.setWorkloadRuntime(workload, "ollama")
+				report("ready", 100, "ready in local Ollama")
+				return DeployOutcome{Runtime: "ollama", InstanceID: workload, AssignedGPUs: gpuCount, Port: 11434}
+			}
+		}
+	}
+	report("downloading", 50, "pulling model via local Ollama...")
+	if out, err := execRun(ctx, nil, "ollama", "pull", modelID); err != nil {
+		return DeployOutcome{Runtime: "ollama", Err: fmt.Errorf("ollama pull failed: %s", truncate(string(out), 240))}
+	}
+	d.setWorkloadRuntime(workload, "ollama")
+	report("ready", 100, "ready in local Ollama")
+	return DeployOutcome{Runtime: "ollama", InstanceID: workload, AssignedGPUs: gpuCount, Port: 11434}
 }

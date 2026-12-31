@@ -144,6 +144,7 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*EnrollResult, error) {
 		NodeID        string `json:"node_id"`
 		Role          string `json:"role"`
 		GRPCPort      int    `json:"grpc_port"`
+		GRPCAddr      string `json:"grpc_addr"`
 		TLSMode       string `json:"tls_mode"`
 		ServerName    string `json:"server_name"`
 		CACertPEM     string `json:"ca_cert_pem"`
@@ -157,6 +158,9 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*EnrollResult, error) {
 	}
 
 	grpcAddr := strings.TrimSpace(opts.GRPCAddr)
+	if grpcAddr == "" {
+		grpcAddr = strings.TrimSpace(enrollResp.GRPCAddr)
+	}
 	if grpcAddr == "" {
 		grpcAddr = net.JoinHostPort(parsedHub.Hostname(), fmt.Sprintf("%d", enrollResp.GRPCPort))
 	}

@@ -4,8 +4,7 @@ import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 
 export function renderRegisteredModels(models) {
   state.models = models || [];
-  const box = $("models-list");
-  box.innerHTML = "";
+  const tbody = $("models-tbody");
   const sel = $("dep-model-select");
   if (sel) {
     const prev = sel.value;
@@ -18,46 +17,65 @@ export function renderRegisteredModels(models) {
     });
     sel.value = prev;
   }
-  if (!state.models.length) {
-    box.innerHTML = '<div class="empty-state">No registered models yet. Click "+ Register Model" to upload or link a model.</div>';
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  const q = ($("model-search-input")?.value || "").trim().toLowerCase();
+  const filtered = state.models.filter((m) => {
+    if (!q) return true;
+    return [m.name, m.version, m.format, m.source_type, m.source_url, m.description].join(" ").toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${state.models.length ? "No models match your search." : 'No registered models yet. Click "+ Register Model" to upload or link a model.'}</td></tr>`;
     if ($("models-pager")) $("models-pager").innerHTML = "";
     return;
   }
-  slicePage("models", state.models, "models-pager", () => renderRegisteredModels(state.models)).forEach((m) => {
-    const row = document.createElement("div");
-    row.className = "item-row";
-    const left = document.createElement("div");
-    const titleRow = document.createElement("div");
-    titleRow.className = "badge-row";
-    const title = document.createElement("strong");
-    title.textContent = `${m.name} (${m.version})`;
-    titleRow.appendChild(title);
-    titleRow.appendChild(badge(m.format || "custom", "badge-blue"));
-    if (m.source_type) titleRow.appendChild(badge(m.source_type, "badge-neutral"));
-    if (m.size_bytes) titleRow.appendChild(badge(formatBytes(m.size_bytes), "badge-neutral"));
 
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    const parts = [
-      `id=${m.id}`,
-      m.sha256 ? `sha256=${m.sha256.slice(0, 12)}...` : "",
-      m.source_url ? m.source_url : "",
-      m.description ? m.description : "",
-    ].filter(Boolean);
-    meta.textContent = parts.join(" · ");
-    left.appendChild(titleRow);
-    left.appendChild(meta);
+  slicePage("models", filtered, "models-pager", () => renderRegisteredModels(state.models), 12).forEach((m) => {
+    const tr = document.createElement("tr");
 
+    const tdName = document.createElement("td");
+    const strong = document.createElement("strong");
+    strong.textContent = m.name;
+    const ver = document.createElement("div");
+    ver.className = "item-meta";
+    ver.textContent = `${m.version || "v1.0.0"} · ${m.id}`;
+    tdName.appendChild(strong);
+    tdName.appendChild(ver);
+    tr.appendChild(tdName);
+
+    const tdFmt = document.createElement("td");
+    const bRow = document.createElement("div");
+    bRow.className = "badge-row";
+    bRow.appendChild(badge(m.format || "custom", "badge-blue"));
+    if (m.source_type) bRow.appendChild(badge(m.source_type, "badge-neutral"));
+    tdFmt.appendChild(bRow);
+    tr.appendChild(tdFmt);
+
+    const tdSize = document.createElement("td");
+    const sz = m.size_bytes ? formatBytes(m.size_bytes) : "--";
+    tdSize.innerHTML = `<div>${sz}</div><div class="item-meta">${m.sha256 ? m.sha256.slice(0, 12) + "…" : "no sha256"}</div>`;
+    tr.appendChild(tdSize);
+
+    const tdSrc = document.createElement("td");
+    tdSrc.className = "cell-truncate";
+    const srcText = m.source_url || m.description || "--";
+    tdSrc.textContent = srcText;
+    tdSrc.title = [m.source_url, m.description].filter(Boolean).join(" — ");
+    tr.appendChild(tdSrc);
+
+    const tdOps = document.createElement("td");
     const actions = document.createElement("div");
     actions.className = "action-row";
+    actions.style.justifyContent = "flex-end";
     const depBtn = document.createElement("button");
-    depBtn.className = "btn btn-secondary";
+    depBtn.className = "btn btn-secondary btn-xs";
     depBtn.textContent = "Deploy";
     depBtn.addEventListener("click", () => openDeployModal(m));
     actions.appendChild(depBtn);
 
     const del = document.createElement("button");
-    del.className = "btn btn-danger";
+    del.className = "btn btn-danger btn-xs";
     del.textContent = "Delete";
     bindInlineConfirm(del, async () => {
       await apiFetch(`/api/v1/models?id=${encodeURIComponent(m.id)}`, { method: "DELETE" });
@@ -65,61 +83,115 @@ export function renderRegisteredModels(models) {
       triggerRefresh();
     });
     actions.appendChild(del);
-
-    row.appendChild(left);
-    row.appendChild(actions);
-    box.appendChild(row);
+    tdOps.appendChild(actions);
+    tr.appendChild(tdOps);
+    tbody.appendChild(tr);
   });
 }
 
 export function renderDeployments(deps) {
-  const box = $("deployments-list");
-  box.innerHTML = "";
-  if (!deps.length) {
-    box.innerHTML = '<div class="empty-state">No deployments created yet.</div>';
+  const tbody = $("deployments-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  const q = ($("dep-search-input")?.value || "").trim().toLowerCase();
+  const stFilter = ($("dep-status-filter")?.value || "").trim().toLowerCase();
+  const filtered = (deps || []).filter((d) => {
+    if (stFilter && (d.status || "").toLowerCase() !== stFilter) return false;
+    if (!q) return true;
+    const nodes = (d.replica_set || []).map((r) => r.node_id).join(" ");
+    return [d.name, d.model_id, d.engine, d.target_node, d.node_id, nodes].join(" ").toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${deps.length ? "No deployments match your filter." : "No deployments created yet."}</td></tr>`;
     if ($("deployments-pager")) $("deployments-pager").innerHTML = "";
     return;
   }
-  slicePage("deployments", deps, "deployments-pager", () => renderDeployments(state.deployments)).forEach((d) => {
-    const row = document.createElement("div");
-    row.className = "item-row";
-    const left = document.createElement("div");
-    const title = document.createElement("div");
-    title.textContent = `${d.name} → ${d.model_id}`;
-    const meta = document.createElement("div");
-    meta.className = "item-meta";
-    const parts = [
-      `target=${d.target_node}`,
-      d.node_id ? `node=${d.node_id}` : "",
-      d.engine ? `engine=${d.engine}` : "",
-      `status=${d.status}${d.degraded ? " (degraded)" : ""}`,
-      `replicas=${d.replicas}`,
-      `weight=${d.weight}`,
-      d.strategy ? `strategy=${d.strategy}` : "",
-      d.revision ? `rev=${d.revision}` : "",
-      d.runtime ? `runtime=${d.runtime}` : "",
-    ].filter(Boolean);
-    meta.textContent = parts.join(" · ");
-    left.appendChild(title);
-    left.appendChild(meta);
-    const replicas = d.replica_set || [];
-    if (replicas.length) {
-      const rep = document.createElement("div");
-      rep.className = "item-meta";
-      rep.textContent =
-        "副本: " +
-        replicas.map((r) => `${r.node_id}:${r.status}${r.port ? "@" + r.port : ""}`).join(" | ");
-      left.appendChild(rep);
+
+  slicePage("deployments", filtered, "deployments-pager", () => renderDeployments(state.deployments), 12).forEach((d) => {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    const strong = document.createElement("strong");
+    strong.textContent = d.name;
+    const sub = document.createElement("div");
+    sub.className = "item-meta";
+    sub.textContent = `${d.model_id} · rev ${d.revision || 1}`;
+    tdName.appendChild(strong);
+    tdName.appendChild(sub);
+    tr.appendChild(tdName);
+
+    const tdStatus = document.createElement("td");
+    const stCls =
+      d.status === "running"
+        ? d.degraded
+          ? "badge-amber"
+          : "badge-green"
+        : d.status === "failed"
+          ? "badge-red"
+          : d.status === "deploying"
+            ? "badge-blue"
+            : "badge-neutral";
+    const stageLabel =
+      d.status === "deploying" && d.stage
+        ? d.stage === "downloading" && d.progress > 0
+          ? `downloading ${Math.round(d.progress)}%`
+          : d.stage
+        : d.degraded
+          ? `${d.status} (degraded)`
+          : d.status;
+    tdStatus.appendChild(badge(stageLabel, stCls));
+    if (d.status === "deploying") {
+      const pct = Math.max(0, Math.min(100, Math.round(d.progress || 0)));
+      const pWrap = document.createElement("div");
+      pWrap.className = "mini-gpu-cell";
+      pWrap.style.marginTop = "4px";
+      const pMeta = document.createElement("div");
+      pMeta.className = "item-meta cell-truncate";
+      const pText = d.progress_msg ? `${d.stage || "deploying"} · ${d.progress_msg}` : `${d.stage || "deploying"} ${pct}%`;
+      pMeta.textContent = pText;
+      pMeta.title = pText;
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = Math.max(3, pct) + "%";
+      track.appendChild(fill);
+      pWrap.appendChild(pMeta);
+      pWrap.appendChild(track);
+      tdStatus.appendChild(pWrap);
     }
     if (d.last_error) {
       const err = document.createElement("div");
-      err.className = "item-meta";
-      err.textContent = "error: " + d.last_error;
-      left.appendChild(err);
+      err.className = "item-meta cell-truncate";
+      err.textContent = d.last_error;
+      err.title = d.last_error;
+      tdStatus.appendChild(err);
     }
+    tr.appendChild(tdStatus);
 
-    const actions = document.createElement("div");
-    actions.className = "action-row";
+    const tdRep = document.createElement("td");
+    const replicas = d.replica_set || [];
+    const runningRep = replicas.filter((r) => r.status === "running").length;
+    const line1 = document.createElement("div");
+    line1.className = "badge-row";
+    if (d.engine) line1.appendChild(badge(d.engine, "badge-neutral"));
+    const cnt = document.createElement("span");
+    cnt.className = "hint";
+    cnt.textContent = `${runningRep}/${d.replicas || replicas.length || 1} running`;
+    line1.appendChild(cnt);
+    tdRep.appendChild(line1);
+    if (replicas.length) {
+      const rSub = document.createElement("div");
+      rSub.className = "item-meta cell-truncate";
+      const summary = replicas.map((r) => `${r.node_id}:${r.status}${r.port ? "@" + r.port : ""}`).join(" · ");
+      rSub.textContent = summary;
+      rSub.title = summary;
+      tdRep.appendChild(rSub);
+    }
+    tr.appendChild(tdRep);
+
+    const tdWeight = document.createElement("td");
     if (d.status !== "stopped") {
       const weightInput = document.createElement("input");
       weightInput.className = "weight-input";
@@ -127,7 +199,7 @@ export function renderDeployments(deps) {
       weightInput.min = "0";
       weightInput.max = "100";
       weightInput.value = String(d.weight);
-      weightInput.title = "灰度权重 0-100（0 = 不接流量）";
+      weightInput.title = "Canary traffic weight 0-100 (0 = drained)";
       weightInput.addEventListener("change", async () => {
         const weight = parseInt(weightInput.value, 10);
         if (Number.isNaN(weight) || weight < 0 || weight > 100) return;
@@ -136,47 +208,78 @@ export function renderDeployments(deps) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: d.id, weight }),
         });
+        showToast(`Updated weight for "${d.name}" to ${weight}`, "success");
         triggerRefresh();
       });
-      actions.appendChild(weightInput);
+      tdWeight.appendChild(weightInput);
+    } else {
+      tdWeight.innerHTML = '<span class="hint">--</span>';
+    }
+    tr.appendChild(tdWeight);
+
+    const tdOps = document.createElement("td");
+    const actions = document.createElement("div");
+    actions.className = "action-row";
+    actions.style.justifyContent = "flex-end";
+    if (d.status === "failed") {
+      const retry = document.createElement("button");
+      retry.className = "btn btn-primary btn-xs";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", async () => {
+        const res = await apiFetch("/api/v1/deployments/retry", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: d.id }),
+        });
+        if (res.ok) {
+          showToast(`Retrying "${d.name}" (resuming partial download if present)`, "success");
+          triggerRefresh();
+        } else {
+          showToast("Failed to retry deployment", "error");
+        }
+      });
+      actions.appendChild(retry);
     }
     if (d.status === "running") {
       const restart = document.createElement("button");
-      restart.className = "btn btn-secondary";
-      restart.textContent = "Rolling Restart";
+      restart.className = "btn btn-secondary btn-xs";
+      restart.textContent = "Restart";
       restart.addEventListener("click", async () => {
         await apiFetch("/api/v1/deployments/restart", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: d.id }),
         });
+        showToast(`Rolling restart triggered for "${d.name}"`, "success");
         triggerRefresh();
       });
       actions.appendChild(restart);
     }
     if (d.status === "running" || d.status === "deploying" || d.status === "failed") {
       const stop = document.createElement("button");
-      stop.className = "btn btn-secondary";
+      stop.className = "btn btn-secondary btn-xs";
       stop.textContent = "Stop";
-      stop.addEventListener("click", async () => {
+      bindInlineConfirm(stop, async () => {
         await apiFetch(`/api/v1/deployments?id=${encodeURIComponent(d.id)}`, { method: "DELETE" });
+        showToast(`Stopped deployment "${d.name}"`, "success");
         triggerRefresh();
       });
       actions.appendChild(stop);
     }
     if (d.status === "stopped") {
       const purge = document.createElement("button");
-      purge.className = "btn btn-danger";
+      purge.className = "btn btn-danger btn-xs";
       purge.textContent = "Remove";
-      purge.addEventListener("click", async () => {
+      bindInlineConfirm(purge, async () => {
         await apiFetch(`/api/v1/deployments?id=${encodeURIComponent(d.id)}&purge=1`, { method: "DELETE" });
+        showToast(`Removed deployment "${d.name}"`, "success");
         triggerRefresh();
       });
       actions.appendChild(purge);
     }
-    row.appendChild(left);
-    row.appendChild(actions);
-    box.appendChild(row);
+    tdOps.appendChild(actions);
+    tr.appendChild(tdOps);
+    tbody.appendChild(tr);
   });
 }
 
@@ -426,4 +529,14 @@ export function initModelsAndDeploymentsEvents() {
       btn.disabled = false;
     }
   });
+
+  if ($("model-search-input")) {
+    $("model-search-input").addEventListener("input", () => renderRegisteredModels(state.models));
+  }
+  if ($("dep-search-input")) {
+    $("dep-search-input").addEventListener("input", () => renderDeployments(state.deployments));
+  }
+  if ($("dep-status-filter")) {
+    $("dep-status-filter").addEventListener("change", () => renderDeployments(state.deployments));
+  }
 }

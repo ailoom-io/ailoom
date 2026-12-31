@@ -104,9 +104,10 @@
       <header class="topbar">
         <h2 id="view-title">Overview</h2>
         <div class="topbar-right">
-          <span id="auth-badge" class="badge badge-neutral">Auth: --</span>
+          <button id="tz-toggle-btn" type="button" class="btn btn-secondary btn-xs tz-toggle-btn" title="Switch display timezone between browser local time and UTC">TZ: Local</button>
+          <span id="auth-badge" class="badge badge-amber hidden">Auth: Open (Dev)</span>
+          <span id="user-badge" class="user-chip hidden"></span>
           <button id="logout-btn" class="btn btn-ghost hidden">Sign Out</button>
-          <button id="refresh-btn" class="btn btn-secondary">Refresh</button>
         </div>
       </header>
 
@@ -138,7 +139,7 @@
               <div class="panel-header">
                 <div>
                   <h3>Gateway Usage Trend</h3>
-                  <span class="hint">Inference volume &amp; token consumption</span>
+                  <span id="usage-chart-hint" class="hint">Inference volume &amp; token consumption</span>
                 </div>
                 <div class="action-row">
                   <select id="usage-days-select">
@@ -155,26 +156,19 @@
             </div>
           </div>
 
-          <div class="panel">
-            <div class="panel-header">
-              <div>
-                <h3>Unified Gateway Endpoints</h3>
-                <span class="hint">Single OpenAI-compatible entry point across compute nodes, deployments &amp; upstreams</span>
-              </div>
-              <button id="open-gateway-guide-ov-btn" class="btn btn-secondary btn-xs">cURL Quickstart</button>
+          <div class="panel gateway-bar">
+            <div class="gateway-bar-left">
+              <span class="gateway-bar-title">OpenAI Gateway</span>
+              <code id="unified-endpoint" class="gateway-url">--</code>
+              <button id="copy-unified-endpoint-btn" type="button" class="btn btn-secondary btn-xs">Copy</button>
+              <button id="open-gateway-guide-ov-btn" type="button" class="btn btn-ghost btn-xs">cURL</button>
             </div>
-            <div class="kv-grid">
-              <div>
-                <span class="kv-label">OpenAI Unified Endpoint</span>
-                <span class="inline-copy-row">
-                  <code id="unified-endpoint">--</code>
-                  <button id="copy-unified-endpoint-btn" type="button" class="btn btn-ghost btn-xs">Copy</button>
-                </span>
-              </div>
-              <div><span class="kv-label">gRPC Reverse Tunnel</span><code id="stat-grpc">--</code></div>
-              <div><span class="kv-label">3rd-Party Upstreams</span><span id="stat-upstreams">0</span></div>
-              <div><span class="kv-label">Registered Models</span><span id="stat-reg-models">0</span></div>
-              <div><span class="kv-label">External Endpoints (online/total)</span><span id="stat-endpoints">0 / 0</span></div>
+            <div class="gateway-bar-stats">
+              <span class="gateway-stat clickable" data-nav="upstreams">Upstreams <strong id="stat-upstreams">0</strong></span>
+              <span class="gateway-stat-sep">·</span>
+              <span class="gateway-stat clickable" data-nav="models">Models <strong id="stat-reg-models">0</strong></span>
+              <span class="gateway-stat-sep">·</span>
+              <span class="gateway-stat clickable" data-nav="upstreams">Endpoints <strong id="stat-endpoints">0 / 0</strong></span>
             </div>
           </div>
 
@@ -197,19 +191,35 @@
             <div class="panel-header">
               <div>
                 <h3>Connected Compute Nodes</h3>
-                <span class="hint">Outbound mTLS gRPC · Local action whitelists are read-only</span>
+                <span class="hint">Outbound mTLS gRPC · Click any node or Manage to inspect GPUs, models &amp; run whitelisted actions</span>
               </div>
               <button id="open-enroll-modal-btn" class="btn btn-primary">+ Add Node</button>
             </div>
-            <div id="nodes-container" class="nodes-list"></div>
-            <div id="nodes-pager" class="pager"></div>
-          </div>
-          <div class="panel">
-            <div class="panel-header">
-              <h3>Whitelisted Action Output</h3>
-              <button id="clear-action-btn" class="btn btn-ghost">Clear</button>
+            <div class="filter-bar">
+              <input id="node-search-input" placeholder="Search node ID, label, GPU or model..." />
+              <select id="node-role-filter">
+                <option value="">All Roles</option>
+                <option value="edge">edge</option>
+                <option value="cloud">cloud</option>
+              </select>
             </div>
-            <pre id="action-output" class="terminal terminal-sm">Trigger any whitelisted action on a node to inspect output.</pre>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Node</th>
+                    <th>Accelerators (GPU / VRAM)</th>
+                    <th>Instances / Models</th>
+                    <th>Actions</th>
+                    <th style="text-align:right;">Operations</th>
+                  </tr>
+                </thead>
+                <tbody id="nodes-tbody">
+                  <tr><td colspan="5" class="empty-state">No compute nodes connected yet. Click "+ Add Node" to enroll a node.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="nodes-pager" class="pager"></div>
           </div>
         </section>
 
@@ -223,7 +233,25 @@
               </div>
               <button id="open-model-modal-btn" class="btn btn-primary">+ Register Model</button>
             </div>
-            <div id="models-list" class="item-list"></div>
+            <div class="filter-bar">
+              <input id="model-search-input" placeholder="Search model name, format, source or URL..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Format / Source</th>
+                    <th>Size / SHA-256</th>
+                    <th>Source / Notes</th>
+                    <th style="text-align:right;">Operations</th>
+                  </tr>
+                </thead>
+                <tbody id="models-tbody">
+                  <tr><td colspan="5" class="empty-state">No registered models yet. Click "+ Register Model" to upload or link a model.</td></tr>
+                </tbody>
+              </table>
+            </div>
             <div id="models-pager" class="pager"></div>
           </div>
         </section>
@@ -238,7 +266,32 @@
               </div>
               <button id="open-deploy-modal-btn" class="btn btn-primary">+ New Deployment</button>
             </div>
-            <div id="deployments-list" class="item-list"></div>
+            <div class="filter-bar">
+              <input id="dep-search-input" placeholder="Search deployment name, model or node..." />
+              <select id="dep-status-filter">
+                <option value="">All Status</option>
+                <option value="running">running</option>
+                <option value="deploying">deploying</option>
+                <option value="failed">failed</option>
+                <option value="stopped">stopped</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Deployment / Model</th>
+                    <th>Status</th>
+                    <th>Engine &amp; Replicas</th>
+                    <th>Weight</th>
+                    <th style="text-align:right;">Operations</th>
+                  </tr>
+                </thead>
+                <tbody id="deployments-tbody">
+                  <tr><td colspan="5" class="empty-state">No deployments created yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
             <div id="deployments-pager" class="pager"></div>
           </div>
         </section>
@@ -256,7 +309,24 @@
                 <button id="open-svc-modal-btn" class="btn btn-primary">+ New Service</button>
               </div>
             </div>
-            <div id="services-list" class="item-list"></div>
+            <div class="filter-bar">
+              <input id="svc-search-input" placeholder="Search service name, target or description..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Service</th>
+                    <th>Health</th>
+                    <th>Routing Targets</th>
+                    <th style="text-align:right;">Operations</th>
+                  </tr>
+                </thead>
+                <tbody id="services-tbody">
+                  <tr><td colspan="4" class="empty-state">No unified services yet. Click "+ New Service" to map one unified name across nodes, deployments, or upstreams.</td></tr>
+                </tbody>
+              </table>
+            </div>
             <div id="services-pager" class="pager"></div>
           </div>
         </section>
@@ -271,7 +341,30 @@
               </div>
               <button id="open-up-modal-btn" class="btn btn-primary">+ Add Upstream</button>
             </div>
-            <div id="upstreams-list" class="item-list"></div>
+            <div class="filter-bar">
+              <input id="up-search-input" placeholder="Search upstream name, URL or model..." />
+              <select id="up-kind-filter">
+                <option value="">All Types</option>
+                <option value="cloud_api">Cloud API</option>
+                <option value="self_hosted">Self-Hosted</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Upstream</th>
+                    <th>Status</th>
+                    <th>Base URL</th>
+                    <th>Models</th>
+                    <th style="text-align:right;">Operations</th>
+                  </tr>
+                </thead>
+                <tbody id="upstreams-tbody">
+                  <tr><td colspan="5" class="empty-state">No external upstreams configured. Click "+ Add Upstream" to add a Cloud API or Self-Hosted endpoint.</td></tr>
+                </tbody>
+              </table>
+            </div>
             <div id="upstreams-pager" class="pager"></div>
           </div>
         </section>
@@ -296,7 +389,25 @@
                 <button id="copy-new-key" class="btn btn-secondary">Copy</button>
               </div>
             </div>
-            <div id="keys-list" class="item-list"></div>
+            <div class="filter-bar">
+              <input id="key-search-input" placeholder="Search API key name, prefix or allowed service..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>API Key</th>
+                    <th>Scope / QPS</th>
+                    <th>Usage</th>
+                    <th>Token Quota</th>
+                    <th style="text-align:right;">Operations</th>
+                  </tr>
+                </thead>
+                <tbody id="keys-tbody">
+                  <tr><td colspan="5" class="empty-state">No dynamically issued API keys yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
             <div id="keys-pager" class="pager"></div>
           </div>
         </section>
@@ -368,7 +479,7 @@
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>Time (UTC)</th>
+                    <th id="reqlog-time-header">Time</th>
                     <th>Status</th>
                     <th>Caller / IP</th>
                     <th>Model / Path</th>
@@ -710,8 +821,29 @@
     </div>
   </div>
 
+  <!-- Node Detail & Whitelisted Actions Modal -->
+  <div id="node-detail-modal" class="dialog-backdrop hidden">
+    <div class="dialog-card dialog-card-wide">
+      <div class="dialog-header">
+        <div class="badge-row">
+          <h3 id="node-detail-title">Node Detail</h3>
+          <div id="node-detail-badges" class="badge-row"></div>
+        </div>
+        <button id="close-node-detail-btn" type="button" class="btn btn-ghost">✕</button>
+      </div>
+      <div id="node-detail-content" class="node-detail-body"></div>
+      <div class="node-detail-output-wrap">
+        <div class="panel-header" style="margin-bottom:6px;">
+          <span class="sub-section-title" style="margin:0;">Action Output</span>
+          <button id="clear-action-btn" type="button" class="btn btn-ghost btn-xs">Clear</button>
+        </div>
+        <pre id="action-output" class="terminal terminal-sm">Trigger any whitelisted action above to inspect output.</pre>
+      </div>
+    </div>
+  </div>
+
   <!-- Run Parameterized Node Action Modal -->
-  <div id="action-modal" class="dialog-backdrop hidden">
+  <div id="action-modal" class="dialog-backdrop dialog-backdrop-top hidden">
     <div class="dialog-card">
       <div class="dialog-header">
         <h3 id="act-modal-title">Run Action</h3>

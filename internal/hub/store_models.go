@@ -47,8 +47,11 @@ type ServiceDeployment struct {
 	Runtime    string `json:"runtime,omitempty"`     // docker | k8s | simulated
 	InstanceID string `json:"instance_id,omitempty"` // 容器 ID / PID（取首个副本，便于旧 UI 展示）
 	LastError  string `json:"last_error,omitempty"`
-	Status     string `json:"status"` // pending, deploying, running, failed, stopped
-	Endpoint   string `json:"endpoint"`
+	Status      string  `json:"status"` // pending, deploying, running, failed, stopped
+	Stage       string  `json:"stage,omitempty"`
+	Progress    float32 `json:"progress,omitempty"`
+	ProgressMsg string  `json:"progress_msg,omitempty"`
+	Endpoint    string  `json:"endpoint"`
 	// 部署策略
 	ReplicaSet []DeploymentReplica `json:"replica_set,omitempty"`
 	Strategy   string              `json:"strategy,omitempty"` // spread（默认，唯一已实现策略）
@@ -81,13 +84,16 @@ func (d *ServiceDeployment) AggregateReplicas() {
 	switch {
 	case running == len(d.ReplicaSet):
 		d.Status, d.Degraded, d.LastError = "running", false, ""
+		d.Stage, d.Progress, d.ProgressMsg = "ready", 100, ""
 	case running > 0:
 		d.Status, d.Degraded = "running", true
 	case failed == len(d.ReplicaSet):
 		d.Status, d.Degraded = "failed", false
+		d.Stage = "failed"
 	case stopped == len(d.ReplicaSet):
 		d.Status = "stopped"
 		d.Degraded = false
+		d.Stage, d.Progress, d.ProgressMsg = "", 0, ""
 	default:
 		_ = deploying
 		d.Status = "deploying"

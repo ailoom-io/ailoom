@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	Version           = "0.2.6"
+	Version           = "0.2.7"
 	nodeIDMetadataKey = "x-ailoom-node-id"
 	BuiltinLogsAction = "__ailoom_logs"
 	// deployedInstanceConcurrency 是 Hub 下发部署出来的实例的并发上限：
@@ -365,12 +365,27 @@ func (a *Agent) runControlRecvLoop(
 					})
 					return
 				}
-				deployCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				// 不对大权重下载设硬总超时；随会话上下文取消，并由下载读取看门狗与 Hub 进度保活看门狗检测卡死。
+				deployCtx, cancel := context.WithCancel(ctx)
 				defer cancel()
 				replicaIndex := int(req.GetReplicaIndex())
 				a.logger.Infof("deploy model=%s engine=%s replica=%d gpus=%v sha256=%q source=%q",
 					req.GetModelId(), req.GetEngine(), replicaIndex, req.GetGpus(), req.GetSha256(), req.GetSourceUrl())
-				out := a.deployer.Deploy(deployCtx, req.GetModelId(), req.GetSourceUrl(), req.GetEngine(), req.GetSha256(), req.GetGpus(), int(req.GetPort()), replicaIndex)
+				progressFn := func(stage string, pct float32, msg string) {
+					_ = sendCtrl(&ailoomv1.AgentControlFrame{
+						RequestId:       id,
+						TimestampUnixMs: time.Now().UnixMilli(),
+						Payload: &ailoomv1.AgentControlFrame_DeployProgress{
+							DeployProgress: &ailoomv1.DeployProgress{
+								ModelId:         req.GetModelId(),
+								Stage:           stage,
+								ProgressPercent: pct,
+								Message:         msg,
+							},
+						},
+					})
+				}
+				out := a.deployer.Deploy(deployCtx, req.GetModelId(), req.GetSourceUrl(), req.GetEngine(), req.GetSha256(), req.GetGpus(), int(req.GetPort()), replicaIndex, progressFn)
 				res := &ailoomv1.DeployResult{
 					ModelId:      req.GetModelId(),
 					Ok:           out.Err == nil,

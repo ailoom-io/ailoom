@@ -1,4 +1,4 @@
-import { $, views, titles } from "./js/dom.js";
+import { $, views, titles, getTimeZoneMode, setTimeZoneMode, updateTimeZoneUI } from "./js/dom.js";
 import { apiFetch, getToken, setToken } from "./js/api.js";
 import { state, registerAppHandlers } from "./js/state.js";
 import { showLoginPage, showPasswordChangePage, showAppShell, initAuthEvents } from "./js/auth.js";
@@ -18,18 +18,46 @@ import { fetchRequestLogs, initRequestLogsEvents } from "./js/request_logs.js";
 
 let initialLoaded = false;
 let lastUsageFetchAt = 0;
+let pendingExtID = "";
 const USAGE_POLL_INTERVAL_MS = 60_000;
 
-function switchView(name, extTitle, extPath) {
+function parseHashRoute() {
+  const raw = (window.location.hash || "").replace(/^#\/?/, "").trim();
+  if (!raw) return { view: "overview", extId: "" };
+  if (raw.startsWith("ext/")) {
+    const extId = decodeURIComponent(raw.slice(4));
+    return { view: "ext", extId };
+  }
+  if (views.includes(raw) && raw !== "ext") {
+    return { view: raw, extId: "" };
+  }
+  return { view: "overview", extId: "" };
+}
+
+function syncHash(view, extId = "") {
+  const target = view === "ext" && extId ? `#/ext/${encodeURIComponent(extId)}` : `#/${view}`;
+  if (window.location.hash !== target) {
+    window.location.hash = target;
+  }
+}
+
+function switchView(name, extTitle, extPath, extId = "", skipHash = false) {
   state.currentView = name;
   views.forEach((v) => {
     const pane = $("view-" + v);
     if (pane) pane.classList.toggle("hidden", v !== name);
   });
   document.querySelectorAll(".nav-item").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === name);
+    if (name === "ext") {
+      btn.classList.toggle("active", btn.dataset.view === "ext" && btn.dataset.extId === extId);
+    } else {
+      btn.classList.toggle("active", btn.dataset.view === name);
+    }
   });
   $("view-title").textContent = name === "ext" ? extTitle || "Extension" : titles[name] || name;
+  if (!skipHash) {
+    syncHash(name, extId);
+  }
   if (name === "ext" && extPath) {
     if ($("ext-frame").getAttribute("src") !== extPath) {
       $("ext-frame").setAttribute("src", extPath);
@@ -56,9 +84,14 @@ function renderExtensions(exts) {
     const btn = document.createElement("button");
     btn.className = "nav-item";
     btn.dataset.view = "ext";
+    btn.dataset.extId = ext.id;
     btn.textContent = ext.title;
-    btn.addEventListener("click", () => switchView("ext", ext.title, ext.entry_path));
+    btn.addEventListener("click", () => switchView("ext", ext.title, ext.entry_path, ext.id));
     nav.appendChild(btn);
+    if (pendingExtID && ext.id === pendingExtID) {
+      pendingExtID = "";
+      switchView("ext", ext.title, ext.entry_path, ext.id, true);
+    }
   });
 }
 
@@ -231,12 +264,20 @@ async function checkAuthAndRefresh(full = true) {
   try {
     const res = await apiFetch("/api/v1/auth/status");
     const auth = await res.json();
-    $("auth-badge").textContent = auth.auth_enabled
-      ? auth.authenticated
-        ? "Auth: Verified"
-        : "Auth: Required"
-      : "Auth: Open (Dev)";
-    $("auth-badge").className = "badge " + (auth.authenticated ? "badge-green" : "badge-amber");
+    const authBadge = $("auth-badge");
+    if (authBadge) {
+      // 仅在开发免密模式下显示提醒；正常已登录态不重复展示无意义的 "Auth: Verified"
+      authBadge.classList.toggle("hidden", Boolean(auth.auth_enabled));
+    }
+    const userBadge = $("user-badge");
+    if (userBadge) {
+      if (auth.username) {
+        userBadge.textContent = auth.username;
+        userBadge.classList.remove("hidden");
+      } else {
+        userBadge.classList.add("hidden");
+      }
+    }
     $("logout-btn").classList.toggle("hidden", !getToken());
 
     if (auth.auth_enabled && !auth.authenticated) {
@@ -268,7 +309,6 @@ registerAppHandlers({
 document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
-$("refresh-btn").addEventListener("click", () => checkAuthAndRefresh(true));
 
 // Global modal UX: press Esc or click backdrop to close any open modal dialog.
 document.addEventListener("keydown", (e) => {
@@ -289,6 +329,40 @@ initModelsAndDeploymentsEvents();
 initServicesUpstreamsKeysEvents();
 initPlaygroundEvents();
 initRequestLogsEvents();
+
+updateTimeZoneUI();
+const tzToggleBtn = $("tz-toggle-btn");
+if (tzToggleBtn) {
+  tzToggleBtn.addEventListener("click", () => {
+    const next = getTimeZoneMode() === "utc" ? "local" : "utc";
+    setTimeZoneMode(next);
+    updateTimeZoneUI();
+    renderAlerts(state.alertsData || { alerts: [], counts: {} });
+    renderAPIKeys(state.keys || []);
+    if (state.currentView === "requests") fetchRequestLogs();
+    if (state.currentView === "logs") fetchLogs();
+  });
+}
+
+// 根据 URL hash 恢复当前页面，并支持浏览器前进/后退切换菜单。
+function applyHashRoute() {
+  const { view, extId } = parseHashRoute();
+  if (view === "ext" && extId) {
+    const btn = document.querySelector(`.nav-item[data-view="ext"][data-ext-id="${CSS.escape(extId)}"]`);
+    if (btn) {
+      btn.click();
+    } else {
+      pendingExtID = extId;
+    }
+    return;
+  }
+  if (view !== state.currentView || !window.location.hash) {
+    switchView(view, "", "", "", false);
+  }
+}
+
+window.addEventListener("hashchange", applyHashRoute);
+applyHashRoute();
 
 checkAuthAndRefresh(true);
 

@@ -1,4 +1,4 @@
-import { $, badge, svgNode, SERIES_COLORS, copyToClipboard, showToast } from "./dom.js";
+import { $, badge, svgNode, SERIES_COLORS, copyToClipboard, showToast, formatTimestamp } from "./dom.js";
 import { apiFetch } from "./api.js";
 import { state, slicePage, triggerRefresh, navigateToView } from "./state.js";
 
@@ -12,11 +12,17 @@ export function renderStatus(s) {
   $("stat-models").textContent = String(s.available_models ?? 0);
   $("stat-deployments").textContent = String(s.deployments_count ?? 0);
   $("stat-gpus").textContent = String(s.total_accelerators ?? 0);
-  $("stat-grpc").textContent = s.grpc_addr || "--";
+  if ($("stat-grpc")) {
+    $("stat-grpc").textContent = s.grpc_addr || "--";
+    $("stat-grpc").title = s.grpc_addr || "";
+  }
   $("stat-upstreams").textContent = String(s.upstreams_count ?? 0);
   $("stat-reg-models").textContent = String(s.registered_models ?? 0);
   $("stat-endpoints").textContent = `${s.endpoints_online ?? 0} / ${s.endpoints_count ?? 0}`;
-  $("unified-endpoint").textContent = window.location.origin + "/v1/chat/completions";
+  const baseOrigin = (s.public_http_url || "").replace(/\/+$/, "") || window.location.origin;
+  state.publicHTTPURL = baseOrigin;
+  $("unified-endpoint").textContent = baseOrigin + "/v1/chat/completions";
+  $("unified-endpoint").title = baseOrigin + "/v1/chat/completions";
 }
 
 export function renderMetrics(m) {
@@ -123,7 +129,8 @@ export function renderAlerts(data) {
     if (a.last_seen_at) {
       const ts = document.createElement("span");
       ts.className = "alert-time";
-      ts.textContent = a.last_seen_at.replace("T", " ");
+      ts.textContent = formatTimestamp(a.last_seen_at);
+      ts.title = `UTC: ${a.last_seen_at}`;
       right.appendChild(ts);
     }
     if (a.status === "firing") {
@@ -202,13 +209,18 @@ export function initOverviewEvents() {
     showToast("Alert webhook saved", "success");
   });
 
-  document.querySelectorAll(".stat-card.clickable[data-nav]").forEach((card) => {
-    card.addEventListener("click", () => navigateToView(card.dataset.nav));
+  document.querySelectorAll(".clickable[data-nav]").forEach((el) => {
+    el.addEventListener("click", () => navigateToView(el.dataset.nav));
   });
 
   if ($("copy-unified-endpoint-btn")) {
     $("copy-unified-endpoint-btn").addEventListener("click", () => {
       copyToClipboard($("unified-endpoint").textContent, $("copy-unified-endpoint-btn"));
+    });
+  }
+  if ($("copy-grpc-addr-btn")) {
+    $("copy-grpc-addr-btn").addEventListener("click", () => {
+      copyToClipboard($("stat-grpc").textContent, $("copy-grpc-addr-btn"));
     });
   }
 }

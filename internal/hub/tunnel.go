@@ -176,9 +176,12 @@ func (t *tunnelService) ControlStream(stream ailoomv1.TunnelService_ControlStrea
 		case *ailoomv1.AgentControlFrame_ActionResult:
 			sess.DeliverActionResult(frame.GetRequestId(), p.ActionResult)
 		case *ailoomv1.AgentControlFrame_DeployProgress:
+			prog := p.DeployProgress
+			sess.TouchDeploy(frame.GetRequestId())
 			t.hub.logger.Infof("deploy progress node=%s model=%s stage=%s pct=%.1f%% msg=%s",
-				info.NodeID, p.DeployProgress.GetModelId(), p.DeployProgress.GetStage(),
-				p.DeployProgress.GetProgressPercent(), p.DeployProgress.GetMessage())
+				info.NodeID, prog.GetModelId(), prog.GetStage(),
+				prog.GetProgressPercent(), prog.GetMessage())
+			t.hub.updateDeploymentProgress(info.NodeID, prog.GetModelId(), prog.GetStage(), prog.GetProgressPercent(), prog.GetMessage())
 		case *ailoomv1.AgentControlFrame_DeployResult:
 			res := p.DeployResult
 			t.hub.logger.Infof("deploy result node=%s model=%s ok=%v runtime=%s instance=%s err=%s",
